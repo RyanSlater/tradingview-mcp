@@ -8,15 +8,22 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_set_source', 'Set Pine Script source code in the editor', {
+  server.tool('pine_set_source', 'Set Pine Script source code in the editor buffer. NOTE: this does NOT change the editor\'s save target — a save afterwards writes the LINKED script (returned as editor_linked_title), not a new one.', {
     source: z.string().describe('Pine Script source code to inject'),
   }, async ({ source }) => {
     try { return jsonResult(await core.setSource({ source })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_compile', 'Compile / add the current Pine Script to the chart', {}, async () => {
-    try { return jsonResult(await core.compile()); }
+  server.tool('pine_compile', 'Compile / add the current Pine Script to the chart. SAVE-FREE by default: clicks only "Add to chart"/"Update on chart" and refuses (success=false, needs_commit=true) when the only available action would commit a save. Pass commit=true to explicitly authorize saving to the editor-linked script.', {
+    commit: z.boolean().optional().describe('Explicitly authorize committing a SAVE to the editor-linked script when no save-free button exists (default false — never saves silently)'),
+  }, async ({ commit }) => {
+    try { return jsonResult(await core.compile({ commit })); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+  });
+
+  server.tool('pine_add_to_chart', 'Add/update the current editor buffer on the chart WITHOUT saving — strictly save-free (clicks only "Add to chart"/"Update on chart"; never saves). Those save-free buttons are present in most editor states (including some dirty buffers); when only save-class buttons exist this tool refuses — returning the reason and the editor-linked title — rather than committing a save.', {}, async () => {
+    try { return jsonResult(await core.addToChart()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -25,7 +32,7 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S)', {}, async () => {
+  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S) to the editor-LINKED script (returned as save_target). Blocks and cancels TradingView\'s replace-confirmation dialog ("already exists") rather than overwriting an unseen script. Audit pine_list_scripts after saving.', {}, async () => {
     try { return jsonResult(await core.save()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
@@ -35,22 +42,25 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_smart_compile', 'Intelligent compile: detects button, compiles, checks errors, reports study changes', {}, async () => {
-    try { return jsonResult(await core.smartCompile()); }
+  server.tool('pine_smart_compile', 'Intelligent compile: detects button, compiles, checks errors, reports study changes. SAVE-FREE by default: refuses (success=false, needs_commit=true, editor_linked_title reported) when the only compile path would commit a save. Pass commit=true to explicitly authorize the save — the result then reports committed_save and save_target. Never saves silently.', {
+    commit: z.boolean().optional().describe('Explicitly authorize committing a SAVE to the editor-linked script when no save-free button exists (default false — never saves silently)'),
+  }, async ({ commit }) => {
+    try { return jsonResult(await core.smartCompile({ commit })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_new', 'Create a new blank Pine Script', {
-    type: z.enum(['indicator', 'strategy', 'library']).describe('Type of script to create'),
+  server.tool('pine_new', 'DISABLED FOR SAFETY — always returns the safe alternative instead of acting. It used to blank the editor buffer WITHOUT unlinking the save target, so the next save overwrote an unrelated script (live incidents 2026-05-30, 2026-07-11). Use TradingView\'s native "Make a copy", then pine_open the copy and verify editor_linked_title before saving.', {
+    type: z.enum(['indicator', 'strategy', 'library']).describe('Type of script that was going to be created (echoed in the guidance)'),
   }, async ({ type }) => {
     try { return jsonResult(await core.newScript({ type })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_open', 'Open a saved Pine Script by name', {
-    name: z.string().describe('Name of the saved script to open (case-insensitive match)'),
-  }, async ({ name }) => {
-    try { return jsonResult(await core.openScript({ name })); }
+  server.tool('pine_open', 'Open a saved Pine Script by name into the editor buffer. Matches exact name/title first; a substring match is used only when UNIQUE (ambiguity is an error listing the candidates; set exact=true to forbid substring matching). IMPORTANT: loading does NOT relink the editor\'s save target — the result reports editor_linked_title and warns when it differs from the opened script.', {
+    name: z.string().describe('Name of the saved script to open (case-insensitive)'),
+    exact: z.boolean().optional().describe('Require an exact name/title match; never fall back to substring matching (default false)'),
+  }, async ({ name, exact }) => {
+    try { return jsonResult(await core.openScript({ name, exact })); }
     catch (err) { return jsonResult({ success: false, source: 'internal_api', error: err.message }, true); }
   });
 

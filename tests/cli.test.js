@@ -148,3 +148,21 @@ describe('CLI — pine check (server compile)', () => {
     assert.ok(result.error_count > 0);
   });
 });
+
+describe('CLI — pine new is disabled for safety', () => {
+  // The refusal is unconditional (pine_new caused live-script overwrites), so it
+  // holds whether or not TradingView is connected — no CDP needed for this.
+  it('refuses and exits nonzero', () => {
+    const { exitCode, stderr } = run(['pine', 'new', 'indicator'], { timeout: 20000 });
+    assert.equal(exitCode, 1);
+    assert.ok(stderr.includes('disabled for safety'));
+  });
+});
+
+describe('CLI — pine subcommands include the save-free add path', () => {
+  it('pine --help lists the new "add" subcommand', () => {
+    const { stdout, exitCode } = run(['pine', '--help']);
+    assert.equal(exitCode, 0);
+    assert.ok(stdout.includes('add'));
+  });
+});

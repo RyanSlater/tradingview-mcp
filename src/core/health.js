@@ -159,10 +159,73 @@ export async function uiState() {
   return { success: true, ...state };
 }
 
+async function probeCdp(cdpPort) {
+  try {
+    const http = await import('http');
+    const body = await new Promise((resolve) => {
+      const req = http.get(`http://localhost:${cdpPort}/json/version`, (res) => {
+        let data = '';
+        res.on('data', (chunk) => data += chunk);
+        res.on('end', () => resolve(data));
+      });
+      req.on('error', () => resolve(null));
+      req.setTimeout(1500, () => { req.destroy(); resolve(null); });
+    });
+    return body ? JSON.parse(body) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isTvProcessRunning(platform) {
+  try {
+    if (platform === 'win32') {
+      const out = execSync('tasklist /FI "IMAGENAME eq TradingView.exe" /NH', { timeout: 5000 }).toString();
+      return /TradingView\.exe/i.test(out);
+    }
+    execSync('pgrep -f TradingView', { timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function launch({ port, kill_existing } = {}) {
   const cdpPort = port || 9222;
-  const killFirst = kill_existing !== false;
   const platform = process.platform;
+
+  // 1) CDP already answering? The running instance is usable as-is.
+  const alive = await probeCdp(cdpPort);
+  if (alive) {
+    return {
+      success: true, already_running: true, cdp_ready: true,
+      cdp_port: cdpPort, cdp_url: `http://localhost:${cdpPort}`,
+      browser: alive.Browser, user_agent: alive['User-Agent'],
+      note: 'TradingView is already running with CDP enabled — reusing it (nothing launched, nothing killed). The CDP port was confirmed responding; run tv_health_check to confirm a TradingView chart target is actually present (the port alone does not prove it).',
+    };
+  }
+
+  // 2) Running WITHOUT the debug port? Launching over a running instance
+  //    does NOT enable the port (the new process just hands off to the
+  //    existing one), so the only paths are user-closes-it or force-kill.
+  //    Force-kill risks unsaved chart/layout/editor state — refuse unless
+  //    explicitly told (kill_existing now defaults FALSE, was true).
+  const running = isTvProcessRunning(platform);
+  if (running && kill_existing !== true) {
+    throw new Error(
+      `TradingView is already running WITHOUT remote debugging (CDP port ${cdpPort} not responding). `
+      + 'Launching a second instance would NOT enable the port, so refusing to proceed. Options: '
+      + '(1) close TradingView yourself (protects unsaved work), then re-run tv_launch; '
+      + '(2) re-run with kill_existing=true to force-kill and relaunch — unsaved chart/layout/editor state will be lost.'
+    );
+  }
+  if (running && kill_existing === true) {
+    try {
+      if (platform === 'win32') execSync('taskkill /F /IM TradingView.exe', { timeout: 5000 });
+      else execSync('pkill -f TradingView', { timeout: 5000 });
+      await new Promise(r => setTimeout(r, 1500));
+    } catch { /* raced to exit */ }
+  }
 
   const pathMap = {
     darwin: [
@@ -184,6 +247,7 @@ export async function launch({ port, kill_existing } = {}) {
   };
 
   let tvPath = null;
+  let installKind = 'standard';
   const candidates = pathMap[platform] || pathMap.linux;
   for (const p of candidates) {
     if (p && existsSync(p)) { tvPath = p; break; }
@@ -197,6 +261,22 @@ export async function launch({ port, kill_existing } = {}) {
     } catch { /* ignore */ }
   }
 
+  // Windows Store (MSIX) install: not on PATH and not under the standard
+  // dirs — resolve via the package manifest. Direct-exe launch from the
+  // InstallLocation with the debug flag is the proven recipe.
+  if (!tvPath && platform === 'win32') {
+    try {
+      const loc = execSync(
+        'powershell -NoProfile -Command "(Get-AppxPackage -Name \'*TradingView*\' | Select-Object -First 1).InstallLocation"',
+        { timeout: 10000 }
+      ).toString().trim();
+      if (loc) {
+        const candidate = `${loc}\\TradingView.exe`;
+        if (existsSync(candidate)) { tvPath = candidate; installKind = 'msix'; }
+      }
+    } catch { /* no MSIX package */ }
+  }
+
   if (!tvPath && platform === 'darwin') {
     try {
       const found = execSync('mdfind "kMDItemFSName == TradingView.app" | head -1', { timeout: 5000 }).toString().trim();
@@ -208,15 +288,7 @@ export async function launch({ port, kill_existing } = {}) {
   }
 
   if (!tvPath) {
-    throw new Error(`TradingView not found on ${platform}. Searched: ${candidates.join(', ')}. Launch manually with: /path/to/TradingView --remote-debugging-port=${cdpPort}`);
-  }
-
-  if (killFirst) {
-    try {
-      if (platform === 'win32') execSync('taskkill /F /IM TradingView.exe', { timeout: 5000 });
-      else execSync('pkill -f TradingView', { timeout: 5000 });
-      await new Promise(r => setTimeout(r, 1500));
-    } catch { /* may not be running */ }
+    throw new Error(`TradingView not found on ${platform}. Searched: ${candidates.join(', ')}${platform === 'win32' ? ', plus Get-AppxPackage (MSIX)' : ''}. Launch manually with: /path/to/TradingView --remote-debugging-port=${cdpPort}`);
   }
 
   const child = spawn(tvPath, [`--remote-debugging-port=${cdpPort}`], { detached: true, stdio: 'ignore' });
@@ -224,28 +296,18 @@ export async function launch({ port, kill_existing } = {}) {
 
   for (let i = 0; i < 15; i++) {
     await new Promise(r => setTimeout(r, 1000));
-    try {
-      const http = await import('http');
-      const ready = await new Promise((resolve) => {
-        http.get(`http://localhost:${cdpPort}/json/version`, (res) => {
-          let data = '';
-          res.on('data', (chunk) => data += chunk);
-          res.on('end', () => resolve(data));
-        }).on('error', () => resolve(null));
-      });
-      if (ready) {
-        const info = JSON.parse(ready);
-        return {
-          success: true, platform, binary: tvPath, pid: child.pid,
-          cdp_port: cdpPort, cdp_url: `http://localhost:${cdpPort}`,
-          browser: info.Browser, user_agent: info['User-Agent'],
-        };
-      }
-    } catch { /* retry */ }
+    const info = await probeCdp(cdpPort);
+    if (info) {
+      return {
+        success: true, cdp_ready: true, platform, binary: tvPath, install_kind: installKind, pid: child.pid,
+        cdp_port: cdpPort, cdp_url: `http://localhost:${cdpPort}`,
+        browser: info.Browser, user_agent: info['User-Agent'],
+      };
+    }
   }
 
   return {
-    success: true, platform, binary: tvPath, pid: child.pid, cdp_port: cdpPort, cdp_ready: false,
+    success: true, platform, binary: tvPath, install_kind: installKind, pid: child.pid, cdp_port: cdpPort, cdp_ready: false,
     warning: 'TradingView launched but CDP not responding yet. It may still be loading. Try tv_health_check in a few seconds.',
   };
 }

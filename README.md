@@ -273,14 +273,15 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 
 | Tool | Step |
 |------|------|
-| `pine_set_source` | 1. Inject code into editor |
-| `pine_smart_compile` | 2. Compile with auto-detection + error check |
-| `pine_get_errors` | 3. Read compilation errors if any |
-| `pine_get_console` | 4. Read log.info() output |
-| `pine_save` | 5. Save to TradingView cloud |
+| `pine_set_source` | 1. Inject code into editor (buffer only — save target unchanged) |
+| `pine_add_to_chart` | 2. Render buffer on chart **without saving** (refuses if a save would be required) |
+| `pine_smart_compile` | 3. Compile with auto-detection + error check — save-free by default; `commit=true` explicitly authorizes a save |
+| `pine_get_errors` | 4. Read compilation errors if any |
+| `pine_get_console` | 5. Read log.info() output |
+| `pine_save` | 6. Save the editor-LINKED script (blocks the "already exists" replace dialog; audit `pine_list_scripts` after) |
 | `pine_get_source` | Read current script (**warning: can be 200KB+ for complex scripts**) |
-| `pine_new` | Create blank indicator/strategy/library |
-| `pine_open` / `pine_list_scripts` | Open or list saved scripts |
+| `pine_new` | **Disabled for safety** — returns the native "Make a copy" procedure instead (the old blank-buffer behavior silently overwrote unrelated scripts) |
+| `pine_open` / `pine_list_scripts` | Open (reports `editor_linked_title`; unique-substring or `exact=true`) or list saved scripts |
 | `pine_analyze` | Offline static analysis (no chart needed) |
 | `pine_check` | Server-side compile check (no chart needed) |
 
@@ -307,7 +308,7 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 | `watchlist_get` / `watchlist_add` | Read/modify watchlist |
 | `layout_list` / `layout_switch` | Manage saved layouts |
 | `ui_open_panel` / `ui_click` / `ui_evaluate` | UI automation |
-| `tv_launch` / `tv_health_check` / `tv_discover` | Connection management |
+| `tv_launch` / `tv_health_check` / `tv_discover` | Connection management (`tv_launch` detects MSIX installs, reuses a CDP-enabled instance, and refuses to kill a running non-CDP instance unless `kill_existing=true`) |
 
 ## Context Management
 
@@ -343,7 +344,7 @@ The key flag: `--remote-debugging-port=9222`
 npm test
 ```
 
-29 tests covering: Pine Script static analysis, server-side compilation, and CLI routing.
+34 tests covering: Pine Script static analysis, server-side compilation, CLI routing, exit-code semantics, and the pine_new safety refusal.
 
 ## Architecture
 
@@ -351,7 +352,7 @@ npm test
 Claude Code  ←→  MCP Server (stdio)  ←→  CDP (port 9222)  ←→  TradingView Desktop (Electron)
 ```
 
-- **Transport**: MCP over stdio (78 tools) + CLI (`tv` command, 30 commands with 66 subcommands)
+- **Transport**: MCP over stdio (79 tools) + CLI (`tv` command, 30 commands with 66 subcommands)
 - **Connection**: Chrome DevTools Protocol on localhost:9222
 - **Streaming**: Poll-and-diff loop with deduplication, JSONL output to stdout
 - **No dependencies** beyond `@modelcontextprotocol/sdk` and `chrome-remote-interface`

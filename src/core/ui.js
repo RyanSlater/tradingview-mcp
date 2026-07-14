@@ -10,21 +10,46 @@ export async function click({ by, value }) {
       var by = ${JSON.stringify(by)};
       var value = ${escaped};
       var el = null;
+      var matchMode = null;
       if (by === 'aria-label') el = document.querySelector('[aria-label="' + value.replace(/"/g, '\\\\"') + '"]');
       else if (by === 'data-name') el = document.querySelector('[data-name="' + value.replace(/"/g, '\\\\"') + '"]');
       else if (by === 'text') {
+        // Visible elements only. Nested spans can double the accessible text
+        // ("Add to chart" reads as "Add to chartAdd to chart"), so match in
+        // three passes: exact → doubled-text → normalized substring
+        // (shortest visible match wins — most specific).
+        function norm(s) { return (s || '').replace(/\\s+/g, ' ').trim(); }
+        function dedupe(s) {
+          if (s.length > 0 && s.length % 2 === 0) {
+            var h = s.substring(0, s.length / 2);
+            if (h + h === s) return h;
+          }
+          return s;
+        }
+        var target = norm(value).toLowerCase();
         var candidates = document.querySelectorAll('button, a, [role="button"], [role="menuitem"], [role="tab"]');
+        var exact = null, doubled = null, includes = [];
         for (var i = 0; i < candidates.length; i++) {
-          var text = candidates[i].textContent.trim();
-          if (text === value || text.toLowerCase() === value.toLowerCase()) { el = candidates[i]; break; }
+          if (candidates[i].offsetParent === null) continue;
+          var low = norm(candidates[i].textContent).toLowerCase();
+          if (low === target) { exact = candidates[i]; break; }
+          if (!doubled && dedupe(low) === target) { doubled = candidates[i]; continue; }
+          if (low.indexOf(target) !== -1) includes.push(candidates[i]);
+        }
+        if (exact) { el = exact; matchMode = 'exact'; }
+        else if (doubled) { el = doubled; matchMode = 'deduped_nested_span'; }
+        else if (includes.length > 0) {
+          includes.sort(function(a, b) { return norm(a.textContent).length - norm(b.textContent).length; });
+          el = includes[0];
+          matchMode = includes.length === 1 ? 'substring' : 'substring_shortest_of_' + includes.length;
         }
       } else if (by === 'class-contains') el = document.querySelector('[class*="' + value.replace(/"/g, '\\\\"') + '"]');
       if (!el) return { found: false };
       el.click();
-      return { found: true, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().substring(0, 80), aria_label: el.getAttribute('aria-label') || null, data_name: el.getAttribute('data-name') || null };
+      return { found: true, match_mode: matchMode, tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().substring(0, 80), aria_label: el.getAttribute('aria-label') || null, data_name: el.getAttribute('data-name') || null };
     })()
   `);
-  if (!result || !result.found) throw new Error('No matching element found for ' + by + '="' + value + '"');
+  if (!result || !result.found) throw new Error('No matching element found for ' + by + '="' + value + '"' + (by === 'text' ? ' (visible elements only; matching tolerates nested-span text doubling and falls back to substring)' : ''));
   return { success: true, clicked: result };
 }
 

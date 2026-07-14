@@ -18,7 +18,7 @@ export function registerAlertTools(server) {
   });
 
   server.tool('alert_delete', 'Delete all alerts or open context menu for deletion', {
-    delete_all: z.coerce.boolean().optional().describe('Delete all alerts'),
+    delete_all: z.boolean().optional().describe('Delete all alerts (z.boolean, not coerced: the string "false" must NOT flip to true on a deletion-intent flag)'),
   }, async ({ delete_all }) => {
     try { return jsonResult(await core.deleteAlerts({ delete_all })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }

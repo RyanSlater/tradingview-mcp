@@ -18,9 +18,9 @@ export function registerHealthTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('tv_launch', 'Launch TradingView Desktop with Chrome DevTools Protocol (remote debugging) enabled. Auto-detects install location on Mac, Windows, and Linux.', {
+  server.tool('tv_launch', 'Launch TradingView Desktop with Chrome DevTools Protocol (remote debugging) enabled. Auto-detects install location on Mac, Windows (incl. Microsoft Store/MSIX installs), and Linux. If TradingView is already running WITH CDP it is reused; if running WITHOUT CDP the tool REFUSES (launching over a running instance cannot enable the port) unless kill_existing=true.', {
     port: z.coerce.number().optional().describe('CDP port (default 9222)'),
-    kill_existing: z.coerce.boolean().optional().describe('Kill existing TradingView instances first (default true)'),
+    kill_existing: z.boolean().optional().describe('Force-kill a running TradingView and relaunch (default false). Applies ONLY when TradingView is running WITHOUT CDP — an instance already answering on the CDP port is always reused as-is and never killed, even if this is true. A running non-CDP instance is otherwise refused, to protect unsaved work.'),
   }, async ({ port, kill_existing }) => {
     try { return jsonResult(await core.launch({ port, kill_existing })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }

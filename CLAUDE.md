@@ -1,6 +1,6 @@
 # TradingView MCP — Claude Instructions
 
-68 tools for reading and controlling a live TradingView Desktop chart via CDP (port 9222).
+79 tools for reading and controlling a live TradingView Desktop chart via CDP (port 9222).
 
 ## Decision Tree — Which Tool When
 
@@ -42,14 +42,18 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `chart_set_visible_range` → zoom to exact date range (unix timestamps)
 
 ### "Work on Pine Script"
-1. `pine_set_source` → inject code into editor
-2. `pine_smart_compile` → compile with auto-detection + error check
-3. `pine_get_errors` → read compilation errors
-4. `pine_get_console` → read log.info() output
-5. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
-6. `pine_save` → save to TradingView cloud
-7. `pine_new` → create blank indicator/strategy/library
-8. `pine_open` → load a saved script by name
+
+**Save-target safety (load-bearing):** the Pine Editor keeps ONE linked script that every save writes — and loading source into the buffer (`pine_open`, `pine_set_source`) does NOT relink it. Two live scripts were destroyed by silent saves (2026-05-30, 2026-07-11). The tools now enforce safe defaults:
+
+1. `pine_open` → load a saved script by name. Verify the returned `editor_linked_title` matches before ANY save. Ambiguous names error out (`exact=true` forbids substring matching)
+2. `pine_set_source` → inject code into editor (buffer only; save target unchanged)
+3. `pine_add_to_chart` → render the buffer on the chart WITHOUT saving (refuses when a save would be required)
+4. `pine_smart_compile` → compile + error check. Save-free by default; `commit=true` explicitly authorizes a save (result reports `committed_save` + `save_target`)
+5. `pine_get_errors` → read compilation errors
+6. `pine_get_console` → read log.info() output
+7. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
+8. `pine_save` → save the LINKED script; blocks the "already exists" replace dialog; audit `pine_list_scripts` after every save
+9. `pine_new` → DISABLED for safety; use TradingView's native "Make a copy", then `pine_open` the copy and verify `editor_linked_title`
 
 ### "Practice trading with replay"
 1. `replay_start` with `date: "2025-03-01"` → enter replay mode
@@ -81,7 +85,7 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `capture_screenshot` → take a screenshot (regions: "full", "chart", "strategy_tester")
 
 ### "TradingView isn't running"
-- `tv_launch` → auto-detect and launch TradingView with CDP on Mac/Win/Linux
+- `tv_launch` → auto-detect (incl. Windows Store/MSIX installs) and launch TradingView with CDP on Mac/Win/Linux. Reuses an already-CDP-enabled instance; REFUSES to touch a running non-CDP instance (launching over it cannot enable the port) unless `kill_existing=true`
 - `tv_health_check` → verify connection is working
 
 ## Context Management Rules

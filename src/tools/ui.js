@@ -3,7 +3,7 @@ import { jsonResult } from './_format.js';
 import * as core from '../core/ui.js';
 
 export function registerUiTools(server) {
-  server.tool('ui_click', 'Click a UI element by aria-label, data-name, text content, or class substring', {
+  server.tool('ui_click', 'Click a UI element by aria-label, data-name, text content, or class substring. Text matching considers only VISIBLE elements and resolves in order: exact -> nested-span de-doubling -> shortest normalized substring (the strategy used is returned as match_mode; substring_shortest_of_N flags an ambiguous match). Prefer aria-label or data-name for a unique/critical target.', {
     by: z.enum(['aria-label', 'data-name', 'text', 'class-contains']).describe('Selector strategy'),
     value: z.string().describe('Value to match against the chosen selector strategy'),
   }, async ({ by, value }) => {

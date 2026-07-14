@@ -22,7 +22,7 @@ const server = new McpServer(
     description: 'AI-assisted TradingView chart analysis and Pine Script development via Chrome DevTools Protocol',
   },
   {
-    instructions: `TradingView MCP — 78 tools for reading and controlling a live TradingView Desktop chart.
+    instructions: `TradingView MCP — 79 tools for reading and controlling a live TradingView Desktop chart.
 
 TOOL SELECTION GUIDE — use this to pick the right tool:
 
@@ -46,8 +46,13 @@ Changing the chart:
 - chart_scroll_to_date → jump to a date (ISO format)
 - indicator_set_inputs → change indicator settings (length, source, etc.)
 
-Pine Script development:
-- pine_set_source → inject code, pine_smart_compile → compile + check errors
+Pine Script development (SAVE-TARGET SAFETY — read before driving the editor):
+- The editor keeps ONE linked script that every save writes. Loading source (pine_open/pine_set_source) does NOT relink it.
+- pine_add_to_chart → render buffer on chart WITHOUT saving (refuses if a save would be required)
+- pine_smart_compile / pine_compile → save-free by default; pass commit=true to explicitly authorize a save (result reports committed_save + save_target)
+- pine_open → reports editor_linked_title; verify it matches before ANY save. Ambiguous names error out; exact=true forbids substring match
+- pine_new → DISABLED (blanked buffer without relinking = live-script overwrites); use TradingView's native "Make a copy"
+- pine_save → saves the LINKED script; blocks the "already exists" replace dialog; audit pine_list_scripts after
 - pine_get_errors → read errors, pine_get_console → read log output
 - WARNING: pine_get_source can return 200KB+ for complex scripts — avoid unless editing
 
@@ -56,7 +61,7 @@ Replay: replay_start → replay_step → replay_trade → replay_status → repl
 Batch: batch_run → run action across multiple symbols/timeframes
 Drawing: draw_shape → horizontal_line, trend_line, rectangle, text
 Alerts: alert_create, alert_list, alert_delete
-Launch: tv_launch → auto-detect and start TradingView with CDP on any platform
+Launch: tv_launch → auto-detect (incl. Windows MSIX) and start TradingView with CDP; reuses a CDP-enabled instance; REFUSES to kill a running non-CDP instance unless kill_existing=true
 Panes: pane_list, pane_set_layout (s, 2h, 2v, 4, 6, 8), pane_focus, pane_set_symbol
 Tabs: tab_list, tab_new, tab_close, tab_switch
 

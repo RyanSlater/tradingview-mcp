@@ -132,7 +132,10 @@ async function execute(handler, values, positionals) {
   try {
     const result = await handler(values, positionals);
     console.log(JSON.stringify(result, null, 2));
-    process.exit(0);
+    // Exit nonzero when a handler RETURNS a refusal (success:false) instead of
+    // throwing — e.g. the save-free Pine tools refusing to commit a save — so
+    // callers can detect it via the exit code.
+    process.exit(result && result.success === false ? 1 : 0);
   } catch (err) {
     handleError(err);
   }

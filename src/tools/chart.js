@@ -29,9 +29,9 @@ export function registerChartTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('chart_manage_indicator', 'Add or remove an indicator/study on the chart', {
+  server.tool('chart_manage_indicator', 'Add or remove an indicator/study on the chart. Built-in studies are added by full name via createStudy; a saved USER Pine script is added through the Indicators dialog when its exact name (or a unique substring) matches — the result then reports method="user_script_dialog" plus the new entity_id.', {
     action: z.enum(['add', 'remove']).describe('Action: add or remove'),
-    indicator: z.string().describe('Full indicator name: "Relative Strength Index", "MACD", "Volume", "Moving Average", "Bollinger Bands", "Moving Average Exponential". Short names like RSI/EMA do NOT work.'),
+    indicator: z.string().describe('For built-ins, the FULL name: "Relative Strength Index", "MACD", "Bollinger Bands", "Moving Average Exponential" (short names like RSI/EMA do NOT work). For a saved user Pine script, pass its exact saved name (a unique substring also resolves).'),
     entity_id: z.string().optional().describe('Entity ID to remove (from chart_get_state). Required for remove.'),
     inputs: z.string().optional().describe('JSON string of input overrides for the indicator (e.g., \'{"length": 20}\')'),
   }, async ({ action, indicator, entity_id, inputs }) => {

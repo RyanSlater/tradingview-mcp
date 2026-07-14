@@ -33,12 +33,22 @@ register('pine', {
       },
     }],
     ['compile', {
-      description: 'Smart compile: detect button, compile, check errors',
-      handler: () => core.smartCompile(),
+      description: 'Smart compile: detect button, compile, check errors. Save-free by default; --commit authorizes saving to the editor-linked script',
+      options: {
+        commit: { type: 'boolean', description: 'Authorize committing a save when no save-free button exists (default: refuse)' },
+      },
+      handler: (opts) => core.smartCompile({ commit: !!opts.commit }),
     }],
     ['raw-compile', {
-      description: 'Click compile/add button without smart detection',
-      handler: () => core.compile(),
+      description: 'Click compile/add button without smart detection. Save-free by default; --commit authorizes saving',
+      options: {
+        commit: { type: 'boolean', description: 'Authorize committing a save when no save-free button exists (default: refuse)' },
+      },
+      handler: (opts) => core.compile({ commit: !!opts.commit }),
+    }],
+    ['add', {
+      description: 'Add/update the buffer on the chart WITHOUT saving (strictly save-free; refuses when a save would be required)',
+      handler: () => core.addToChart(),
     }],
     ['analyze', {
       description: 'Offline static analysis (no TradingView needed)',
@@ -77,17 +87,20 @@ register('pine', {
       handler: () => core.save(),
     }],
     ['new', {
-      description: 'Create a new blank Pine Script (indicator, strategy, library)',
+      description: 'DISABLED for safety — prints the safe "Make a copy" procedure (pine_new caused live script overwrites)',
       handler: (opts, positionals) => {
         const type = positionals[0] || 'indicator';
         return core.newScript({ type });
       },
     }],
     ['open', {
-      description: 'Open a saved Pine Script by name',
+      description: 'Open a saved Pine Script by name (reports the editor-linked save target; --exact forbids substring matching)',
+      options: {
+        exact: { type: 'boolean', description: 'Require an exact name/title match (default: unique substring allowed)' },
+      },
       handler: (opts, positionals) => {
         if (!positionals[0]) throw new Error('Script name required. Usage: tv pine open "My Script"');
-        return core.openScript({ name: positionals.join(' ') });
+        return core.openScript({ name: positionals.join(' '), exact: !!opts.exact });
       },
     }],
     ['list', {
