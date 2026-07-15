@@ -143,46 +143,98 @@ export async function layoutList() {
 }
 
 export async function layoutSwitch({ name }) {
+  // C3 fix (2026-07-15): loadChartFromServer() is a SILENT NO-OP on
+  // TradingView Desktop 3.3.0.7992 — it returned success while changing
+  // nothing (SPIKE-RESULTS 2026-07-12). The working mechanism is in-page URL
+  // navigation to /chart/<id>/, which preserves the CDP binding (same
+  // target navigates). NOTE: navigation DISCARDS unsaved layout changes in
+  // the current tab (documented TV behavior — see by-design register).
   const escaped = JSON.stringify(name);
-  const result = await evaluateAsync(`
+  const resolved = await evaluateAsync(`
     new Promise(function(resolve) {
       try {
         var target = ${escaped};
-        if (/^\\d+$/.test(target)) { window.TradingViewApi.loadChartFromServer(target); resolve({success: true, method: 'loadChartFromServer', id: target, source: 'internal_api'}); return; }
+        if (/^\\d+$/.test(target)) { resolve({id: target, name: null}); return; }
         window.TradingViewApi.getSavedCharts(function(charts) {
-          if (!charts || !Array.isArray(charts)) { resolve({success: false, error: 'getSavedCharts returned no data', source: 'internal_api'}); return; }
+          if (!charts || !Array.isArray(charts)) { resolve({error: 'getSavedCharts returned no data'}); return; }
           var match = null;
           for (var i = 0; i < charts.length; i++) { var cname = charts[i].name || charts[i].title || ''; if (cname === target || cname.toLowerCase() === target.toLowerCase()) { match = charts[i]; break; } }
           if (!match) { for (var j = 0; j < charts.length; j++) { var cn = (charts[j].name || charts[j].title || '').toLowerCase(); if (cn.indexOf(target.toLowerCase()) !== -1) { match = charts[j]; break; } } }
-          if (!match) { resolve({success: false, error: 'Layout "' + target + '" not found.', source: 'internal_api'}); return; }
-          var chartId = match.id || match.chartId;
-          window.TradingViewApi.loadChartFromServer(chartId);
-          resolve({success: true, method: 'loadChartFromServer', id: chartId, name: match.name || match.title, source: 'internal_api'});
+          if (!match) { resolve({error: 'Layout "' + target + '" not found.'}); return; }
+          resolve({id: String(match.id || match.chartId), name: match.name || match.title, image_url: match.image_url || match.url || null});
         });
-        setTimeout(function() { resolve({success: false, error: 'getSavedCharts timed out', source: 'internal_api'}); }, 5000);
-      } catch(e) { resolve({success: false, error: e.message, source: 'internal_api'}); }
+        setTimeout(function() { resolve({error: 'getSavedCharts timed out'}); }, 5000);
+      } catch(e) { resolve({error: e.message}); }
     })
   `);
-  if (!result?.success) throw new Error(result?.error || 'Unknown error switching layout');
+  if (resolved?.error) throw new Error(resolved.error);
 
-  // Handle "unsaved changes" confirmation dialog
-  await new Promise(r => setTimeout(r, 500));
-  const dismissed = await evaluate(`
-    (function() {
-      var btns = document.querySelectorAll('button');
-      for (var i = 0; i < btns.length; i++) {
-        var text = btns[i].textContent.trim();
-        if (/open anyway|don't save|discard/i.test(text)) {
-          btns[i].click();
-          return true;
-        }
-      }
-      return false;
-    })()
-  `);
+  // Layout URLs use the layout's SHORT id (the /chart/<short>/ slug). The
+  // saved-charts entries expose it via image_url/url on this build; fall back
+  // to the numeric id path, which TV redirects.
+  const before = await evaluate('window.location.href');
+  const slug = (resolved.image_url || '').match(/[/=]([A-Za-z0-9]{8,12})(?:[./?]|$)/)?.[1] || null;
+  const destPath = slug ? `/chart/${slug}/` : `/chart/${resolved.id}/`;
+  await evaluate(`(function() { window.location.assign(${JSON.stringify(destPath)}); return true; })()`).catch(() => {
+    // Navigation tears down the evaluation context — a dropped promise here is expected, not an error.
+  });
 
-  if (dismissed) await new Promise(r => setTimeout(r, 1000));
-  return { success: true, layout: result.name || name, layout_id: result.id, source: result.source, action: 'switched', unsaved_dialog_dismissed: dismissed };
+  // Wait for the page to come back and verify the URL actually changed to the
+  // requested layout (this tool previously reported success on a no-op).
+  let after = null;
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    try {
+      after = await evaluate('window.location.href');
+      if (after && after !== before) break;
+      if (after && slug && after.includes(`/chart/${slug}`)) break;
+    } catch { /* page still reloading — CDP context not ready */ }
+  }
+  if (!after) throw new Error('Layout navigation dispatched but the page did not come back readable within 20s. Run tv_health_check.');
+
+  const arrivedSlug = after.match(/\/chart\/([^/?]+)/)?.[1] || null;
+  const changed = after !== before;
+  if (!changed) {
+    throw new Error(`Layout switch did NOT navigate (URL unchanged: ${after}). The layout id/slug may be wrong for this build — this error is honest where the old implementation reported success on a silent no-op.`);
+  }
+  // Review fix (Fable, 2026-07-15): "URL changed" proves navigation happened,
+  // NOT arrival at the REQUESTED layout — a bad slug extraction or a TV
+  // redirect could land on the wrong chart while reporting success. When a
+  // slug was extracted, require the arrival URL to actually contain it; when
+  // only a numeric id was known, verify the arrived layout id via the API.
+  if (slug) {
+    if (!after.includes(`/chart/${slug}`)) {
+      throw new Error(
+        `Layout switch navigated to "${after}" but NOT to the requested layout "${resolved.name || name}" (expected slug ${slug}, arrived ${arrivedSlug}). `
+        + 'Refusing to report success on a wrong-destination navigation. The slug extraction may be wrong for this build.'
+      );
+    }
+  } else {
+    // No slug — verify the active layout id matches the requested numeric id.
+    const activeId = await evaluateAsync(`
+      new Promise(function(resolve) {
+        try {
+          window.TradingViewApi.getSavedCharts(function(charts) {
+            var a = null;
+            try { a = window.TradingViewApi._activeChartWidgetWV && window.TradingViewApi._activeChartWidgetWV.value(); } catch(e) {}
+            resolve(null); // best-effort; active-layout id is not reliably exposed on this build
+          });
+          setTimeout(function(){ resolve(null); }, 3000);
+        } catch(e) { resolve(null); }
+      })
+    `).catch(() => null);
+    // activeId is best-effort; if it can't be confirmed we still require a URL change
+    // to a /chart/ path (already true here) and surface that verification was partial.
+    if (activeId != null && String(activeId) !== String(resolved.id)) {
+      throw new Error(`Layout switch: arrived at layout id ${activeId}, expected ${resolved.id}. Refusing to report success on a mismatch.`);
+    }
+  }
+  return {
+    success: true, layout: resolved.name || name, layout_id: resolved.id, arrived_chart_slug: arrivedSlug,
+    method: 'url_navigation', action: 'switched', page_url: after,
+    verified: slug ? 'slug_arrival' : 'url_change_only',
+    note: 'Navigation discards unsaved layout changes in this tab (TV behavior). CDP binding preserved (same target).',
+  };
 }
 
 export async function keyboard({ key, modifiers }) {

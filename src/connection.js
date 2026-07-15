@@ -2,6 +2,10 @@ import CDP from 'chrome-remote-interface';
 
 let client = null;
 let targetInfo = null;
+// Explicit tab binding (C1/C2 fix, 2026-07-15): when set, every reconnect
+// resolves to THIS target instead of the default "first chart target" —
+// tab_switch/tab_bind own it. Cleared automatically if the target vanishes.
+let boundTargetId = null;
 const CDP_HOST = 'localhost';
 const CDP_PORT = 9222;
 const MAX_RETRIES = 5;
@@ -71,10 +75,58 @@ export async function connect() {
 async function findChartTarget() {
   const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
   const targets = await resp.json();
+  // An explicit binding (tab_switch/tab_bind) wins while its target lives.
+  // Review fix (Fable, 2026-07-15): if an explicit binding was set but its
+  // target has vanished, THROW — do NOT silently fall back to the default
+  // "first chart tab". A silent fallback would let a save/delete-class tool
+  // (pine_save, alert_delete, draw_clear) execute on a DIFFERENT live tab than
+  // the one the caller bound, reporting success — reopening the very
+  // silent-wrong-target class this overhaul closes.
+  if (boundTargetId) {
+    const bound = targets.find(t => t.id === boundTargetId);
+    if (bound) return bound;
+    const lost = boundTargetId;
+    boundTargetId = null; // clear so a subsequent explicit rebind can succeed
+    throw new Error(
+      `CDP binding lost: the explicitly bound tab (${lost}) is no longer present (closed or navigated away). `
+      + 'Refusing to silently fall back to another tab. Re-bind with tab_list + tab_bind/tab_switch, then retry.'
+    );
+  }
   // Prefer targets with tradingview.com/chart in the URL
   return targets.find(t => t.type === 'page' && /tradingview\.com\/chart/i.test(t.url))
     || targets.find(t => t.type === 'page' && /tradingview/i.test(t.url))
     || null;
+}
+
+/**
+ * Re-point the CDP WebSocket to a specific target (C2: real tab binding).
+ * Closes the current client, connects to the given target id, enables the
+ * required domains, and makes the binding sticky for future reconnects.
+ * Throws if the target does not exist.
+ */
+export async function connectTo(targetId) {
+  const resp = await fetch(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
+  const targets = await resp.json();
+  const target = targets.find(t => t.id === targetId);
+  if (!target) {
+    throw new Error(`CDP target ${targetId} not found — the tab may have been closed. Use tab_list to see live targets.`);
+  }
+  if (client) {
+    try { await client.close(); } catch { /* stale socket */ }
+    client = null;
+    targetInfo = null;
+  }
+  client = await CDP({ host: CDP_HOST, port: CDP_PORT, target: targetId });
+  await client.Runtime.enable();
+  await client.Page.enable();
+  await client.DOM.enable();
+  targetInfo = target;
+  boundTargetId = targetId;
+  return client;
+}
+
+export function getBoundTargetId() {
+  return boundTargetId;
 }
 
 export async function getTargetInfo() {
