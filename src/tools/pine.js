@@ -56,12 +56,18 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_open', 'Open a saved Pine Script by name into the editor buffer. Matches exact name/title first; a substring match is used only when UNIQUE (ambiguity is an error listing the candidates; set exact=true to forbid substring matching). IMPORTANT: loading does NOT relink the editor\'s save target — the result reports editor_linked_title and warns when it differs from the opened script.', {
+  server.tool('pine_open', 'Open a saved Pine Script by name. Default (relink=true) drives TradingView\'s NATIVE Open flow, which RELINKS the editor\'s save target to the opened script — verified via the editor header title before returning (save_target_relinked=true). relink=false only loads the SOURCE into the buffer WITHOUT relinking (legacy; a save would still write the OLD linked script). Matches exact name/title first; a substring match is used only when UNIQUE (ambiguity is an error listing the candidates; set exact=true to forbid substring matching).', {
     name: z.string().describe('Name of the saved script to open (case-insensitive)'),
     exact: z.boolean().optional().describe('Require an exact name/title match; never fall back to substring matching (default false)'),
-  }, async ({ name, exact }) => {
-    try { return jsonResult(await core.openScript({ name, exact })); }
+    relink: z.boolean().optional().describe('Drive the native Open flow so the save target RELINKS to this script (default true). false = buffer-only load, save target unchanged.'),
+  }, async ({ name, exact, relink }) => {
+    try { return jsonResult(await core.openScript({ name, exact, relink })); }
     catch (err) { return jsonResult({ success: false, source: 'internal_api', error: err.message }, true); }
+  });
+
+  server.tool('pine_neutralize_buffer', 'Disarm a dirty editor buffer WITHOUT saving: re-pastes the LINKED script\'s own saved source so content-equality clears the "Unsaved version" flag (proven 2026-07-11). Run this after ANY tv_launch relaunch (TradingView session-restore resurrects dirty buffers) and before save-capable operations when the buffer state is untrusted. Buffer-only changes are discarded by design. Refuses when the linked title is unreadable or ambiguous (use pine_open with relink=true instead).', {}, async () => {
+    try { return jsonResult(await core.neutralizeBuffer()); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('pine_list_scripts', 'List saved Pine Scripts', {}, async () => {

@@ -762,6 +762,16 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
         (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
       `);
       if (original === null) return; // Monaco unreachable — do not write blind
+      // Review fix (Fable, 2026-07-15): SKIP when the captured buffer is large.
+      // The restore below injects `original` as ONE evaluate expression; a
+      // ~100KB single evaluate times out and saturates the CDP target 20-30s
+      // (core setSource chunks at 30KB for exactly this reason), and a failed
+      // restore leaves a loaded-gun buffer on a live script. Only run on a
+      // small buffer where the single-expression restore is safe.
+      if (original.length > 20000) {
+        console.warn(`[e2e] pine_set_source test SKIPPED: linked buffer is ${original.length} bytes (>20KB); single-expression restore would risk a CDP timeout leaving an armed buffer. Run against a small throwaway script.`);
+        return;
+      }
       const testCode = '//@version=6\nindicator("E2E Test", overlay=true)\nplot(close)';
       const set = await evaluate(`
         (function() {
@@ -790,6 +800,9 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
           const restored = await evaluate(`
             (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
           `);
+          if (restored !== original) {
+            console.error(`[e2e] ARMED-BUFFER WARNING: failed to restore the editor buffer after injection. The editor may hold dummy source linked to a live script — do NOT save. Restore manually.`);
+          }
           assert.equal(restored, original, 'Buffer restored byte-exact after injection');
         }
       }
