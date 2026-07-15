@@ -35,8 +35,8 @@ export function registerDataTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('quote_get', 'Get real-time quote data for a symbol (price, OHLC, volume)', {
-    symbol: z.string().optional().describe('Symbol to quote (blank = current chart symbol)'),
+  server.tool('quote_get', 'Get real-time quote data from the ACTIVE chart (price, OHLC, volume). There is no per-symbol API: passing symbol only VERIFIES it matches the active chart — a mismatch is an error (the tool used to silently mislabel the active chart\'s data as the requested symbol).', {
+    symbol: z.string().optional().describe('Expected symbol — errors if it does not match the active chart (omit to quote whatever is active)'),
   }, async ({ symbol }) => {
     try { return jsonResult(await core.getQuote({ symbol })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
@@ -47,35 +47,42 @@ export function registerDataTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message, hint: 'Open the DOM panel in TradingView before using this tool.' }, true); }
   });
 
-  server.tool('data_get_pine_lines', 'Read horizontal price levels drawn by Pine Script indicators (line.new). Returns deduplicated price levels per study. Use study_filter to target a specific indicator.', {
-    study_filter: z.string().optional().describe('Substring to match study name (e.g., "Profiler", "NY Levels"). Omit for all.'),
-    verbose: z.coerce.boolean().optional().describe('Return raw line data with IDs, coordinates, colors (default false — returns only unique price levels)'),
-  }, async ({ study_filter, verbose }) => {
-    try { return jsonResult(await core.getPineLines({ study_filter, verbose })); }
+  const STUDY_FILTER_DESC = 'Match study name, case-INsensitive substring (e.g., "profiler" matches "Volume Profiler"). Omit for all.';
+  const EXACT_FILTER_DESC = 'Require the study name to equal study_filter exactly (case-insensitive) instead of substring matching (default false)';
+
+  server.tool('data_get_pine_lines', 'Read price levels drawn by Pine Script indicators (line.new) — BOTH xloc.bar_index and xloc.bar_time drawings. Returns deduplicated horizontal levels per study (verbose adds every line with real time coordinates).', {
+    study_filter: z.string().optional().describe(STUDY_FILTER_DESC),
+    exact_filter: z.boolean().optional().describe(EXACT_FILTER_DESC),
+    verbose: z.coerce.boolean().optional().describe('Return raw line data with IDs, coordinates, times, colors (default false — returns only unique price levels)'),
+  }, async ({ study_filter, exact_filter, verbose }) => {
+    try { return jsonResult(await core.getPineLines({ study_filter, exact_filter, verbose })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_pine_labels', 'Read text labels drawn by Pine Script indicators (label.new). Returns text and price pairs. Use study_filter to target a specific indicator.', {
-    study_filter: z.string().optional().describe('Substring to match study name. Omit for all.'),
+  server.tool('data_get_pine_labels', 'Read text labels drawn by Pine Script indicators (label.new) — BOTH xloc.bar_index and xloc.bar_time drawings. Returns text + price + time per label.', {
+    study_filter: z.string().optional().describe(STUDY_FILTER_DESC),
+    exact_filter: z.boolean().optional().describe(EXACT_FILTER_DESC),
     max_labels: z.coerce.number().optional().describe('Max labels per study (default 50). Set higher if you need all.'),
-    verbose: z.coerce.boolean().optional().describe('Return raw label data with IDs, colors, positions (default false — returns only text + price)'),
-  }, async ({ study_filter, max_labels, verbose }) => {
-    try { return jsonResult(await core.getPineLabels({ study_filter, max_labels, verbose })); }
+    verbose: z.coerce.boolean().optional().describe('Return raw label data with IDs, colors, positions (default false — returns text + price + time)'),
+  }, async ({ study_filter, exact_filter, max_labels, verbose }) => {
+    try { return jsonResult(await core.getPineLabels({ study_filter, exact_filter, max_labels, verbose })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_pine_tables', 'Read table data drawn by Pine Script indicators (table.new). Returns formatted text rows per table. Use study_filter to target a specific indicator.', {
-    study_filter: z.string().optional().describe('Substring to match study name. Omit for all.'),
-  }, async ({ study_filter }) => {
-    try { return jsonResult(await core.getPineTables({ study_filter })); }
+  server.tool('data_get_pine_tables', 'Read table data drawn by Pine Script indicators (table.new). Returns formatted text rows per table.', {
+    study_filter: z.string().optional().describe(STUDY_FILTER_DESC),
+    exact_filter: z.boolean().optional().describe(EXACT_FILTER_DESC),
+  }, async ({ study_filter, exact_filter }) => {
+    try { return jsonResult(await core.getPineTables({ study_filter, exact_filter })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('data_get_pine_boxes', 'Read box/zone boundaries drawn by Pine Script indicators (box.new). Returns deduplicated {high, low} price zones. Use study_filter to target a specific indicator.', {
-    study_filter: z.string().optional().describe('Substring to match study name. Omit for all.'),
-    verbose: z.coerce.boolean().optional().describe('Return all boxes with IDs and coordinates (default false — returns unique price zones)'),
-  }, async ({ study_filter, verbose }) => {
-    try { return jsonResult(await core.getPineBoxes({ study_filter, verbose })); }
+  server.tool('data_get_pine_boxes', 'Read box/zone boundaries drawn by Pine Script indicators (box.new) — BOTH xloc.bar_index and xloc.bar_time drawings. Returns deduplicated {high, low} price zones (verbose adds times and text).', {
+    study_filter: z.string().optional().describe(STUDY_FILTER_DESC),
+    exact_filter: z.boolean().optional().describe(EXACT_FILTER_DESC),
+    verbose: z.coerce.boolean().optional().describe('Return all boxes with IDs, coordinates, times, text (default false — returns unique price zones)'),
+  }, async ({ study_filter, exact_filter, verbose }) => {
+    try { return jsonResult(await core.getPineBoxes({ study_filter, exact_filter, verbose })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 

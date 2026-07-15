@@ -1,8 +1,9 @@
 /**
  * Core batch execution logic.
  */
-import { evaluate, evaluateAsync, getClient, getChartApi, getChartCollection } from '../connection.js';
+import { evaluate, getClient, getChartApi, getChartCollection } from '../connection.js';
 import { waitForChartReady } from '../wait.js';
+import { getOhlcv } from './data.js';
 import { writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
@@ -31,7 +32,15 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
           else if (apiPath) await evaluate(`${apiPath}.setResolution('${tf}')`);
         }
 
-        await waitForChartReady(symbol);
+        // Review fix (Fable, 2026-07-15): CHECK the readiness result. D6 made
+        // waitForChartReady return an honest false on timeout/not-ready; batch
+        // ignored it and would extract the PREVIOUS symbol's data labelled as
+        // the requested one (the mislabeling class G1 fixed elsewhere).
+        const ready = await waitForChartReady(symbol, tf);
+        if (!ready) {
+          results.push({ ...combo, success: false, error: `chart did not become ready for ${symbol}${tf ? ' @ ' + tf : ''} (symbol switch failed or timed out) — skipped to avoid returning the previous symbol's data mislabeled.` });
+          continue;
+        }
         await new Promise(r => setTimeout(r, delay));
 
         let actionResult;
@@ -44,17 +53,19 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
           const filePath = join(SCREENSHOT_DIR, fname);
           writeFileSync(filePath, Buffer.from(data, 'base64'));
           actionResult = { file_path: filePath };
-        } else if (action === 'get_ohlcv' && apiPath) {
+        } else if (action === 'get_ohlcv') {
+          // D4 fix (2026-07-15): batch used exportData() while the standalone
+          // data_get_ohlcv reads bars.valueAt() — two non-equivalent surfaces
+          // under one name. Batch now calls the SAME core extraction.
           const limit = Math.min(ohlcv_count || 100, 500);
-          actionResult = await evaluateAsync(`
-            new Promise(function(resolve, reject) {
-              ${apiPath}.exportData({ includeTime: true, includeSeries: true, includeStudies: false })
-                .then(function(result) {
-                  var bars = (result.data || []).slice(-${limit});
-                  resolve({ bar_count: bars.length, last_bar: bars[bars.length - 1] || null });
-                }).catch(reject);
-            })
-          `);
+          const r = await getOhlcv({ count: limit });
+          actionResult = {
+            bar_count: r.bar_count,
+            last_bar: r.bars[r.bars.length - 1] || null,
+            total_available: r.total_available,
+            warning: r.warning,
+            source: 'direct_bars (same surface as data_get_ohlcv)',
+          };
         } else if (action === 'get_strategy_results') {
           await new Promise(r => setTimeout(r, 1000));
           actionResult = await evaluate(`

@@ -8,14 +8,56 @@ const MAX_TRADES = 20;
 const CHART_API = KNOWN_PATHS.chartApi;
 const BARS_PATH = KNOWN_PATHS.mainSeriesBars;
 
-function buildGraphicsJS(collectionName, mapKey, filter) {
+function buildGraphicsJS(collectionName, mapKey, filter, exactFilter) {
+  // D5 fix (2026-07-15): study_filter is now case-INsensitive, properly
+  // escaped, and supports exact matching. D1 fix: BOTH xloc collections are
+  // read — inner.get(false) holds xloc.bar_index primitives, inner.get(true)
+  // holds xloc.bar_time primitives, which were silently dropped before
+  // (OBPB gates read 0 drawings from a study full of them). D3: index→time
+  // uses the bar series' own timestamps first (exact — no rounding), then
+  // feature-detects the timeScale helper (the API name differs across
+  // builds/logs: indexToUserTime vs _convertIndexToPublicTime).
+  const filterJson = JSON.stringify((filter || '').toLowerCase());
   return `
     (function() {
       var chart = window.TradingViewApi._activeChartWidgetWV.value()._chartWidget;
       var model = chart.model();
       var sources = model.model().dataSources();
       var results = [];
-      var filter = '${filter}';
+      var filter = ${filterJson};
+      var exactFilter = ${JSON.stringify(!!exactFilter)};
+      var bars = null;
+      try { bars = model.mainSeries().bars(); } catch(e) {}
+      var ts = null;
+      try { ts = model.timeScale(); } catch(e) {}
+      var timeSource = null;
+      // Primitive x values are NOT chart indices: each study's graphics carry
+      // an _indexes lookup table and primitives store ORDINALS into it
+      // (live-verified 2026-07-15: x=1 → _indexes[1]=302 → the last bar).
+      // Resolution ladder for the ABSOLUTE index: the bar series' own
+      // timestamps (exact), else timeScale().indexToUserTime (exists on this
+      // build; model._convertIndexToPublicTime does NOT — live-verified).
+      function absIdxToTime(abs) {
+        if (abs == null || typeof abs !== 'number' || !isFinite(abs)) return null;
+        var xi = Math.round(abs);
+        try {
+          if (bars && xi >= bars.firstIndex() && xi <= bars.lastIndex()) {
+            var v = bars.valueAt(xi);
+            if (v && v[0]) { if (!timeSource) timeSource = 'indexes_table+series_bars'; return v[0]; }
+          }
+        } catch(e) {}
+        try {
+          if (ts && typeof ts.indexToUserTime === 'function') {
+            var t = ts.indexToUserTime(xi);
+            if (t != null) {
+              if (!timeSource) timeSource = 'indexes_table+indexToUserTime';
+              return (typeof t === 'object' && typeof t.getTime === 'function') ? Math.round(t.getTime() / 1000) : t;
+            }
+          }
+        } catch(e) {}
+        return null;
+      }
+      function normTime(x) { return x > 1e12 ? Math.round(x / 1000) : x; }
       for (var si = 0; si < sources.length; si++) {
         var s = sources[si];
         if (!s.metaInfo) continue;
@@ -23,35 +65,57 @@ function buildGraphicsJS(collectionName, mapKey, filter) {
           var meta = s.metaInfo();
           var name = meta.description || meta.shortDescription || '';
           if (!name) continue;
-          if (filter && name.indexOf(filter) === -1) continue;
+          if (filter) {
+            var nm = name.toLowerCase();
+            if (exactFilter ? nm !== filter : nm.indexOf(filter) === -1) continue;
+          }
           var g = s._graphics;
           if (!g || !g._primitivesCollection) continue;
           var pc = g._primitivesCollection;
           var items = [];
-          try {
-            var outer = pc.${collectionName};
-            if (outer) {
+          function collect(xlocKey, tag) {
+            try {
+              var outer = pc.${collectionName};
+              if (!outer) return;
               var inner = outer.get('${mapKey}');
-              if (inner) {
-                var coll = inner.get(false);
-                if (coll && coll._primitivesDataById && coll._primitivesDataById.size > 0) {
-                  coll._primitivesDataById.forEach(function(v, id) { items.push({id: id, raw: v}); });
-                }
+              if (!inner) return;
+              var coll = inner.get(xlocKey);
+              if (coll && coll._primitivesDataById && coll._primitivesDataById.size > 0) {
+                coll._primitivesDataById.forEach(function(v, id) { items.push({id: id, xloc: tag, raw: v}); });
               }
-            }
-          } catch(e) {}
+            } catch(e) {}
+          }
+          collect(false, 'bar_index');
+          collect(true, 'bar_time');
           if (items.length === 0 && '${collectionName}' === 'dwgtablecells') {
             try {
               var tcOuter = pc.dwgtablecells;
               if (tcOuter) {
                 var tcColl = tcOuter.get('tableCells');
                 if (tcColl && tcColl._primitivesDataById && tcColl._primitivesDataById.size > 0) {
-                  tcColl._primitivesDataById.forEach(function(v, id) { items.push({id: id, raw: v}); });
+                  tcColl._primitivesDataById.forEach(function(v, id) { items.push({id: id, xloc: null, raw: v}); });
                 }
               }
             } catch(e) {}
           }
-          if (items.length > 0) results.push({name: name, count: items.length, items: items});
+          if (items.length > 0) {
+            var idxTable = null;
+            try { idxTable = g._indexes || null; } catch(e) {}
+            var primXToTime = function(x) {
+              if (x == null || typeof x !== 'number' || !isFinite(x)) return null;
+              var abs = x;
+              if (idxTable && x >= 0 && x < idxTable.length && Math.round(x) === x) abs = idxTable[x];
+              return absIdxToTime(abs);
+            };
+            for (var it = 0; it < items.length; it++) {
+              var v = items[it].raw;
+              var isTimeKeyed = items[it].xloc === 'bar_time';
+              var x1 = v.x1 != null ? v.x1 : v.x;
+              items[it].t1 = x1 == null ? null : (isTimeKeyed ? normTime(x1) : primXToTime(x1));
+              items[it].t2 = v.x2 == null ? null : (isTimeKeyed ? normTime(v.x2) : primXToTime(v.x2));
+            }
+            results.push({name: name, count: items.length, items: items, time_source: timeSource});
+          }
         } catch(e) {}
       }
       return results;
@@ -60,7 +124,8 @@ function buildGraphicsJS(collectionName, mapKey, filter) {
 }
 
 export async function getOhlcv({ count, summary } = {}) {
-  const limit = Math.min(count || 100, MAX_OHLCV_BARS);
+  const requested = count || 100;
+  const limit = Math.min(requested, MAX_OHLCV_BARS);
   let data;
   try {
     data = await evaluate(`
@@ -103,18 +168,63 @@ export async function getOhlcv({ count, summary } = {}) {
     };
   }
 
-  return { success: true, bar_count: data.bars.length, total_available: data.total_bars, source: data.source, bars: data.bars };
+  // D2 honesty (2026-07-15): the chart's series only holds the bars TV has
+  // LOADED (more stream in as you scroll back). When fewer bars come back
+  // than asked for, say so instead of silently under-delivering.
+  const shortfall = data.bars.length < limit;
+  return {
+    success: true,
+    bar_count: data.bars.length,
+    requested: requested,
+    total_available: data.total_bars,
+    source: data.source,
+    warning: requested > MAX_OHLCV_BARS
+      ? `count capped at ${MAX_OHLCV_BARS} (tool limit).`
+      : shortfall
+        ? `Requested ${limit} bars but only ${data.bars.length} are loaded in the chart's series (data-window limit, not a tool cap — TradingView loads history lazily). Scroll further back (chart_scroll_to_date / chart_set_visible_range) to make TV load more, then re-read.`
+        : undefined,
+    bars: data.bars,
+  };
 }
 
 export async function getIndicator({ entity_id }) {
+  const escapedId = JSON.stringify(entity_id);
   const data = await evaluate(`
     (function() {
       var api = ${CHART_API};
-      var study = api.getStudyById('${entity_id}');
-      if (!study) return { error: 'Study not found: ${entity_id}' };
+      var eid = ${escapedId};
+      var study = api.getStudyById(eid);
+      if (!study) return { error: 'Study not found: ' + eid };
       var result = { name: null, inputs: null, visible: null };
       try { result.visible = study.isVisible(); } catch(e) {}
       try { result.inputs = study.getInputValues(); } catch(e) { result.inputs_error = e.message; }
+      // G5 (2026-07-15): expose the IDENTITY TRIPLE so guards stop scraping
+      // dialogs — settings dialogs render the SHORTTITLE, and a bare title
+      // match false-trips (footgun atom 2026-07-14).
+      try {
+        var mi = null;
+        try { if (typeof study.metaInfo === 'function') mi = study.metaInfo(); } catch(e) {}
+        if (!mi) {
+          var srcs = api._chartWidget.model().model().dataSources();
+          for (var i = 0; i < srcs.length; i++) {
+            var s = srcs[i];
+            try {
+              var sid = null;
+              try { sid = typeof s.id === 'function' ? s.id() : s.id; } catch(e2) {}
+              if (sid === eid && s.metaInfo) { mi = s.metaInfo(); break; }
+            } catch(e3) {}
+          }
+        }
+        if (mi) {
+          result.identity = {
+            short_description: mi.shortDescription || null,
+            description: mi.description || null,
+            script_id_part: mi.scriptIdPart || null,
+            is_user_script: /^USER;/.test(mi.scriptIdPart || ''),
+          };
+          result.name = mi.description || mi.shortDescription || null;
+        }
+      } catch(e) {}
       return result;
     })()
   `);
@@ -129,7 +239,7 @@ export async function getIndicator({ entity_id }) {
       return true;
     });
   }
-  return { success: true, entity_id, visible: data?.visible, inputs };
+  return { success: true, entity_id, name: data?.name ?? null, identity: data?.identity ?? null, visible: data?.visible, inputs };
 }
 
 export async function getStrategyResults() {
@@ -243,11 +353,15 @@ export async function getEquity() {
 }
 
 export async function getQuote({ symbol } = {}) {
+  // G1 fix (2026-07-15): this tool can ONLY read the active chart. It used to
+  // stamp the caller's requested symbol onto the active chart's data —
+  // silently wrong numbers. Now it always labels with the ACTIVE symbol and
+  // ERRORS if a requested symbol doesn't match it.
   const data = await evaluate(`
     (function() {
       var api = ${CHART_API};
-      var sym = '${symbol || ''}';
-      if (!sym) { try { sym = api.symbol(); } catch(e) {} }
+      var sym = null;
+      try { sym = api.symbol(); } catch(e) {}
       if (!sym) { try { sym = api.symbolExt().symbol; } catch(e) {} }
       var ext = {};
       try { ext = api.symbolExt() || {}; } catch(e) {}
@@ -270,10 +384,27 @@ export async function getQuote({ symbol } = {}) {
       if (ext.description) quote.description = ext.description;
       if (ext.exchange) quote.exchange = ext.exchange;
       if (ext.type) quote.type = ext.type;
+      if (ext.symbol) quote.ext_symbol = ext.symbol;
       return quote;
     })()
   `);
   if (!data || (!data.last && !data.close)) throw new Error('Could not retrieve quote. The chart may still be loading.');
+
+  if (symbol) {
+    const req = String(symbol).trim().toUpperCase();
+    const active = String(data.symbol || '').toUpperCase();
+    const activeShort = active.split(':').pop();
+    const extSym = String(data.ext_symbol || '').toUpperCase();
+    const matches = active === req || activeShort === req || extSym === req || active.endsWith(':' + req);
+    if (!matches) {
+      throw new Error(
+        `quote_get reads the ACTIVE chart only — requested "${symbol}" but the active chart is "${data.symbol}". `
+        + 'Refusing to mislabel the active chart\'s data as the requested symbol (this tool previously did exactly that). '
+        + 'Switch first (chart_set_symbol / tab_switch) or omit the symbol parameter to quote the active chart.'
+      );
+    }
+  }
+  delete data.ext_symbol;
   return { success: true, ...data };
 }
 
@@ -357,33 +488,35 @@ export async function getStudyValues() {
   return { success: true, study_count: data?.length || 0, studies: data || [] };
 }
 
-export async function getPineLines({ study_filter, verbose } = {}) {
+export async function getPineLines({ study_filter, exact_filter, verbose } = {}) {
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwglines', 'lines', filter));
+  const raw = await evaluate(buildGraphicsJS('dwglines', 'lines', filter, exact_filter));
   if (!raw || raw.length === 0) return { success: true, study_count: 0, studies: [] };
 
   const studies = raw.map(s => {
     const hLevels = [];
     const seen = {};
     const allLines = [];
+    const xlocCounts = { bar_index: 0, bar_time: 0 };
     for (const item of s.items) {
       const v = item.raw;
+      if (item.xloc) xlocCounts[item.xloc]++;
       const y1 = v.y1 != null ? Math.round(v.y1 * 100) / 100 : null;
       const y2 = v.y2 != null ? Math.round(v.y2 * 100) / 100 : null;
-      if (verbose) allLines.push({ id: item.id, y1, y2, x1: v.x1, x2: v.x2, horizontal: v.y1 === v.y2, style: v.st, width: v.w, color: v.ci });
+      if (verbose) allLines.push({ id: item.id, xloc: item.xloc, y1, y2, x1: v.x1, x2: v.x2, time1: item.t1 ?? null, time2: item.t2 ?? null, horizontal: v.y1 === v.y2, style: v.st, width: v.w, color: v.ci });
       if (y1 != null && v.y1 === v.y2 && !seen[y1]) { hLevels.push(y1); seen[y1] = true; }
     }
     hLevels.sort((a, b) => b - a);
-    const result = { name: s.name, total_lines: s.count, horizontal_levels: hLevels };
+    const result = { name: s.name, total_lines: s.count, xloc_counts: xlocCounts, horizontal_levels: hLevels, time_source: s.time_source ?? undefined };
     if (verbose) result.all_lines = allLines;
     return result;
   });
   return { success: true, study_count: studies.length, studies };
 }
 
-export async function getPineLabels({ study_filter, max_labels, verbose } = {}) {
+export async function getPineLabels({ study_filter, exact_filter, max_labels, verbose } = {}) {
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwglabels', 'labels', filter));
+  const raw = await evaluate(buildGraphicsJS('dwglabels', 'labels', filter, exact_filter));
   if (!raw || raw.length === 0) return { success: true, study_count: 0, studies: [] };
 
   const limit = max_labels || 50;
@@ -392,18 +525,19 @@ export async function getPineLabels({ study_filter, max_labels, verbose } = {}) 
       const v = item.raw;
       const text = v.t || '';
       const price = v.y != null ? Math.round(v.y * 100) / 100 : null;
-      if (verbose) return { id: item.id, text, price, x: v.x, yloc: v.yl, size: v.sz, textColor: v.tci, color: v.ci };
-      return { text, price };
+      const time = item.t1 ?? null;
+      if (verbose) return { id: item.id, xloc: item.xloc, text, price, time, x: v.x, yloc: v.yl, size: v.sz, textColor: v.tci, color: v.ci };
+      return { text, price, time };
     }).filter(l => l.text || l.price != null);
     if (labels.length > limit) labels = labels.slice(-limit);
-    return { name: s.name, total_labels: s.count, showing: labels.length, labels };
+    return { name: s.name, total_labels: s.count, showing: labels.length, time_source: s.time_source ?? undefined, labels };
   });
   return { success: true, study_count: studies.length, studies };
 }
 
-export async function getPineTables({ study_filter } = {}) {
+export async function getPineTables({ study_filter, exact_filter } = {}) {
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwgtablecells', 'tableCells', filter));
+  const raw = await evaluate(buildGraphicsJS('dwgtablecells', 'tableCells', filter, exact_filter));
   if (!raw || raw.length === 0) return { success: true, study_count: 0, studies: [] };
 
   const studies = raw.map(s => {
@@ -429,24 +563,26 @@ export async function getPineTables({ study_filter } = {}) {
   return { success: true, study_count: studies.length, studies };
 }
 
-export async function getPineBoxes({ study_filter, verbose } = {}) {
+export async function getPineBoxes({ study_filter, exact_filter, verbose } = {}) {
   const filter = study_filter || '';
-  const raw = await evaluate(buildGraphicsJS('dwgboxes', 'boxes', filter));
+  const raw = await evaluate(buildGraphicsJS('dwgboxes', 'boxes', filter, exact_filter));
   if (!raw || raw.length === 0) return { success: true, study_count: 0, studies: [] };
 
   const studies = raw.map(s => {
     const zones = [];
     const seen = {};
     const allBoxes = [];
+    const xlocCounts = { bar_index: 0, bar_time: 0 };
     for (const item of s.items) {
       const v = item.raw;
+      if (item.xloc) xlocCounts[item.xloc]++;
       const high = v.y1 != null && v.y2 != null ? Math.round(Math.max(v.y1, v.y2) * 100) / 100 : null;
       const low = v.y1 != null && v.y2 != null ? Math.round(Math.min(v.y1, v.y2) * 100) / 100 : null;
-      if (verbose) allBoxes.push({ id: item.id, high, low, x1: v.x1, x2: v.x2, borderColor: v.c, bgColor: v.bc });
+      if (verbose) allBoxes.push({ id: item.id, xloc: item.xloc, high, low, x1: v.x1, x2: v.x2, time1: item.t1 ?? null, time2: item.t2 ?? null, text: v.t || undefined, borderColor: v.c, bgColor: v.bc });
       if (high != null && low != null) { const key = high + ':' + low; if (!seen[key]) { zones.push({ high, low }); seen[key] = true; } }
     }
     zones.sort((a, b) => b.high - a.high);
-    const result = { name: s.name, total_boxes: s.count, zones };
+    const result = { name: s.name, total_boxes: s.count, xloc_counts: xlocCounts, zones, time_source: s.time_source ?? undefined };
     if (verbose) result.all_boxes = allBoxes;
     return result;
   });
