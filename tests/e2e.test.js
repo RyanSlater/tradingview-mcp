@@ -23,6 +23,18 @@ import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import CDP from 'chrome-remote-interface';
 
+// ── LIVE-RUN GATE (quarantine, 2026-07-15) ───────────────────────────────
+// This suite drives a REAL TradingView session over CDP: it changes the
+// active chart's symbol/timeframe/type, adds/removes studies, creates
+// drawings, and opens the Pine editor. Running it against a working session
+// has left artifacts on live charts before (KB: live-probe isolation atom,
+// 2026-07-14). It is therefore SKIPPED unless TV_E2E_ALLOW_LIVE=1 is set,
+// and must only be enabled with a throwaway chart/layout in the foreground.
+const ALLOW_LIVE = process.env.TV_E2E_ALLOW_LIVE === '1';
+const LIVE_GATE = ALLOW_LIVE
+  ? false
+  : 'live E2E gated: set TV_E2E_ALLOW_LIVE=1 and front a throwaway chart/layout first (see CLAUDE.md)';
+
 let client;
 let Runtime;
 let Input;
@@ -61,7 +73,7 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 // ═══════════════════════════════════════════════════════════════════════════
 
-describe('TradingView MCP — Full E2E (70 tools)', () => {
+describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
 
   before(async () => {
     try {
@@ -139,7 +151,9 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
       assert.ok(state.button_count > 0, 'Buttons found');
     });
 
-    it('tv_launch — auto-detect binary (verify path resolution only)', async () => {
+    it('tv_launch — auto-detect binary (verify path resolution only)',
+       { skip: process.platform !== 'darwin' && 'path list below is macOS-only; Windows/Linux detection lives in tv_launch itself' },
+       async () => {
       // tv_launch is destructive (kills TradingView), so we only test path detection
       const { existsSync } = await import('fs');
       const paths = [
@@ -735,9 +749,19 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
       }
     });
 
-    it('pine_set_source — inject code', async () => {
+    it('pine_set_source — inject code (buffer captured and restored)', async () => {
+      // QUARANTINED 2026-07-15: the original test left dummy source in the
+      // buffer of whatever script the editor was LINKED to — a loaded gun
+      // (the next Ctrl+S, by anyone, commits it over that script; this exact
+      // pattern destroyed live scripts — KB footgun atom 2026-05-30).
+      // Now: capture the buffer first, restore it byte-exact afterwards
+      // (content-equality clears the dirty flag without saving).
       const ready = await ensureEditor();
       if (!ready) return;
+      const original = await evaluate(`
+        (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
+      `);
+      if (original === null) return; // Monaco unreachable — do not write blind
       const testCode = '//@version=6\nindicator("E2E Test", overlay=true)\nplot(close)';
       const set = await evaluate(`
         (function() {
@@ -747,11 +771,27 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
           return true;
         })()
       `);
-      if (set) {
-        const readBack = await evaluate(`
-          (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
-        `);
-        assert.ok(readBack && readBack.includes('E2E Test'), 'Source was set');
+      try {
+        if (set) {
+          const readBack = await evaluate(`
+            (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
+          `);
+          assert.ok(readBack && readBack.includes('E2E Test'), 'Source was set');
+        }
+      } finally {
+        if (set) {
+          await evaluate(`
+            (function() {
+              var m = ${FIND_MONACO};
+              if (m) m.editor.setValue(${JSON.stringify(original)});
+              return true;
+            })()
+          `);
+          const restored = await evaluate(`
+            (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
+          `);
+          assert.equal(restored, original, 'Buffer restored byte-exact after injection');
+        }
       }
     });
 
@@ -820,13 +860,18 @@ describe('TradingView MCP — Full E2E (70 tools)', () => {
       assert.ok(typeof entries === 'number', 'Console row count returned');
     });
 
-    it('pine_save — Ctrl+S dispatch', async () => {
+    it('pine_save — editor present (Ctrl+S dispatch REMOVED)', async () => {
+      // QUARANTINED 2026-07-15: the original test fired a REAL Ctrl+S
+      // (modifiers: 2) right after pine_set_source dirtied the buffer, and
+      // ensureEditor() checks only the DOM node — not save-target linkage.
+      // That is the exact pattern that destroyed 4 live scripts (KB footgun
+      // atom 2026-05-30 + addenda). No save may be dispatched from this
+      // suite; save-path correctness is covered by unit/regression tests
+      // against the tool's own triple guard.
       const ready = await ensureEditor();
       if (!ready) return;
-      // Just verify key dispatch doesn't throw
-      await Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
-      await Input.dispatchKeyEvent({ type: 'keyUp', key: 's', code: 'KeyS' });
-      await sleep(300);
+      const editorPresent = await evaluate(`!!document.querySelector('.monaco-editor.pine-editor-monaco')`);
+      assert.ok(editorPresent, 'Editor present (no save dispatched by design)');
     });
 
     it('pine_new — find "New" menu items', async () => {
@@ -923,13 +968,13 @@ val = array.get(a, 5)`;
   // ─── 5. DRAWING (5 tools) ─────────────────────────────────────────────
 
   describe('Drawing', () => {
+    // QUARANTINED 2026-07-15: this block used removeAllShapes() in after()
+    // and in the draw_clear test, and deleted getAllShapes()[0] — all three
+    // destroy the USER's live drawings, not just test artifacts. Every test
+    // below now tracks the ids IT created and touches only those.
+    const createdIds = [];
 
-    after(async () => {
-      // Clean up all drawings
-      try { await evaluate(`${CHART_API}.removeAllShapes()`); } catch {}
-    });
-
-    it('draw_shape — create horizontal line', async () => {
+    async function createTestShape() {
       const quote = await evaluate(`
         (function() {
           var bars = ${BARS_PATH};
@@ -937,8 +982,7 @@ val = array.get(a, 5)`;
           return last ? { time: last[0], price: last[4] } : null;
         })()
       `);
-      if (!quote) return;
-
+      if (!quote) return null;
       const result = await evaluate(`
         (function() {
           var api = ${CHART_API};
@@ -949,6 +993,20 @@ val = array.get(a, 5)`;
           return { entity_id: id };
         })()
       `);
+      if (result && result.entity_id) createdIds.push(result.entity_id);
+      return result;
+    }
+
+    after(async () => {
+      // Remove ONLY the shapes this run created — never removeAllShapes().
+      for (const id of createdIds.splice(0)) {
+        try { await evaluate(`${CHART_API}.removeEntity('${id}')`); } catch {}
+      }
+    });
+
+    it('draw_shape — create horizontal line', async () => {
+      const result = await createTestShape();
+      if (result === null) return; // no bar data — skip
       assert.ok(result, 'Shape created');
       assert.ok(result.entity_id, 'Has entity_id');
     });
@@ -961,17 +1019,17 @@ val = array.get(a, 5)`;
         })()
       `);
       assert.ok(Array.isArray(shapes), 'Shapes is array');
-      assert.ok(shapes.length > 0, 'Has at least one shape');
+      if (createdIds.length > 0) {
+        assert.ok(shapes.some(s => s.id === createdIds[0]), 'List includes the shape this test created');
+      }
     });
 
     it('draw_get_properties — read shape details', async () => {
-      const shapes = await evaluate(`${CHART_API}.getAllShapes()`);
-      if (!shapes || shapes.length === 0) return;
-
+      if (createdIds.length === 0) return; // only inspect our own artifact
       const result = await evaluate(`
         (function() {
           var api = ${CHART_API};
-          var shape = api.getShapeById('${shapes[0].id}');
+          var shape = api.getShapeById('${createdIds[0]}');
           if (!shape) return { error: 'not found' };
           var props = {};
           try { props.points = shape.getPoints(); } catch(e) {}
@@ -983,33 +1041,27 @@ val = array.get(a, 5)`;
       assert.ok(!result.error, 'No error');
     });
 
-    it('draw_remove_one — remove single drawing', async () => {
-      const shapes = await evaluate(`${CHART_API}.getAllShapes()`);
-      if (!shapes || shapes.length === 0) return;
-
-      const id = shapes[0].id;
+    it('draw_remove_one — remove single drawing (own artifact only)', async () => {
+      // QUARANTINED 2026-07-15: was getAllShapes()[0] — could delete a
+      // pre-existing user drawing. Now removes only a shape we created.
+      const result = await createTestShape();
+      if (result === null || !result.entity_id) return;
+      const id = result.entity_id;
       await evaluate(`${CHART_API}.removeEntity('${id}')`);
       const after = await evaluate(`${CHART_API}.getAllShapes()`);
       const stillExists = after.some(s => s.id === id);
       assert.ok(!stillExists, 'Shape removed');
+      const idx = createdIds.indexOf(id);
+      if (idx !== -1) createdIds.splice(idx, 1);
     });
 
-    it('draw_clear — remove all drawings', async () => {
-      // Add a shape first
-      const quote = await evaluate(`
-        (function() {
-          var bars = ${BARS_PATH};
-          var last = bars.valueAt(bars.lastIndex());
-          return last ? { time: last[0], price: last[4] } : null;
-        })()
-      `);
-      if (quote) {
-        await evaluate(`${CHART_API}.createShape({ time: ${quote.time}, price: ${quote.price} }, { shape: 'horizontal_line' })`);
-      }
-
-      await evaluate(`${CHART_API}.removeAllShapes()`);
-      const after = await evaluate(`${CHART_API}.getAllShapes()`);
-      assert.equal(after.length, 0, 'All shapes cleared');
+    it('draw_clear — mechanism exists (NOT invoked against live chart)', async () => {
+      // QUARANTINED 2026-07-15: was a real removeAllShapes() — wiped every
+      // drawing on the user's live chart. The tool's mechanism is verified
+      // by presence; destructive behavior is exercised only on throwaway
+      // charts via the regression suite.
+      const hasRemoveAll = await evaluate(`typeof ${CHART_API}.removeAllShapes === 'function'`);
+      assert.ok(hasRemoveAll, 'removeAllShapes API available (not invoked)');
     });
   });
 
