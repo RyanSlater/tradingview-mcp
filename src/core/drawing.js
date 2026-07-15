@@ -6,6 +6,34 @@ import { evaluate, getChartApi } from '../connection.js';
 export async function drawShape({ shape, point, point2, overrides: overridesRaw, text }) {
   const overrides = overridesRaw ? (typeof overridesRaw === 'string' ? JSON.parse(overridesRaw) : overridesRaw) : {};
   const apiPath = await getChartApi();
+
+  // G2 fix (2026-07-15): horizontal_line only needs a price — when time is
+  // omitted, fill it with the last bar's timestamp (any valid time works for
+  // a horizontal line). Every other shape genuinely needs a time.
+  //
+  // Review fix (Fable, 2026-07-15): treat a NON-POSITIVE/invalid time as
+  // "missing", not just undefined/null. The schema uses z.coerce.number(),
+  // which turns JSON null and "" into 0 BEFORE this guard — so a client
+  // sending "time": null on a non-horizontal shape would otherwise draw
+  // silently at epoch 0. A real bar time is a positive unix timestamp.
+  const timeMissing = point && (point.time === undefined || point.time === null || !Number.isFinite(point.time) || point.time <= 0);
+  if (timeMissing) {
+    if (shape === 'horizontal_line') {
+      const lastTime = await evaluate(`
+        (function() {
+          try {
+            var bars = ${apiPath}._chartWidget.model().mainSeries().bars();
+            var v = bars.valueAt(bars.lastIndex());
+            return v ? v[0] : null;
+          } catch(e) { return null; }
+        })()
+      `);
+      if (lastTime == null) throw new Error('horizontal_line: time omitted and the chart has no bars to derive one from.');
+      point = { ...point, time: lastTime };
+    } else {
+      throw new Error(`shape "${shape}" requires a positive point.time (only horizontal_line may omit it — it is price-only). Received time=${JSON.stringify(point?.time)} (note: null/"" coerce to 0 and are rejected here).`);
+    }
+  }
   const overridesStr = JSON.stringify(overrides || {});
   const textStr = text ? JSON.stringify(text) : '""';
 

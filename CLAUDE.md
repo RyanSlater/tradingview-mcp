@@ -1,6 +1,8 @@
 # TradingView MCP — Claude Instructions
 
-79 tools for reading and controlling a live TradingView Desktop chart via CDP (port 9222).
+81 tools for reading and controlling a live TradingView Desktop chart via CDP (port 9222).
+
+> **Overhaul 2026-07-15 (defect-register close-out).** Save-target linkage, encoding transport, CDP tab binding, data extraction, alerts, input mutation, and ergonomics/honesty were audited and fixed. Load-bearing changes below: `pine_open` now relinks the save target via the native flow; `pine_neutralize_buffer` and `tab_bind` are new; `pine_get_source`/`pine_set_source` are ASCII-armored + fingerprinted; `alert_create` applies its condition; `alert_delete` deletes-and-verifies; `indicator_set_inputs` refuses user Pine studies. See the by-design register at the end.
 
 ## Decision Tree — Which Tool When
 
@@ -45,15 +47,16 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 
 **Save-target safety (load-bearing):** the Pine Editor keeps ONE linked script that every save writes — and loading source into the buffer (`pine_open`, `pine_set_source`) does NOT relink it. Two live scripts were destroyed by silent saves (2026-05-30, 2026-07-11). The tools now enforce safe defaults:
 
-1. `pine_open` → load a saved script by name. Verify the returned `editor_linked_title` matches before ANY save. Ambiguous names error out (`exact=true` forbids substring matching)
-2. `pine_set_source` → inject code into editor (buffer only; save target unchanged)
-3. `pine_add_to_chart` → render the buffer on the chart WITHOUT saving (refuses when a save would be required)
-4. `pine_smart_compile` → compile + error check. Save-free by default; `commit=true` explicitly authorizes a save (result reports `committed_save` + `save_target`)
-5. `pine_get_errors` → read compilation errors
-6. `pine_get_console` → read log.info() output
-7. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
-8. `pine_save` → save the LINKED script; blocks the "already exists" replace dialog; audit `pine_list_scripts` after every save
-9. `pine_new` → DISABLED for safety; use TradingView's native "Make a copy", then `pine_open` the copy and verify `editor_linked_title`
+1. `pine_open` → open a saved script by name. Default `relink=true` drives TradingView's NATIVE Open flow, which RELINKS the editor's save target and verifies it via the header title (`save_target_relinked: true`). `relink=false` loads source into the buffer only (save target unchanged — a save would write the OLD linked script). Ambiguous names error out (`exact=true` forbids substring matching)
+2. `pine_set_source` → inject code into editor (buffer only; save target unchanged). Verifies the buffer fingerprint against the source; chunks large sources to avoid the ~100KB insertText timeout
+3. `pine_neutralize_buffer` → disarm a dirty buffer WITHOUT saving (re-pastes the LINKED script's saved source; content-equality clears the "Unsaved version" flag). Run after ANY `tv_launch` relaunch (session-restore resurrects dirty buffers)
+4. `pine_add_to_chart` → render the buffer on the chart WITHOUT saving (refuses when a save would be required; reports `needs_native_open` for the dirty-buffer/stale-link state)
+5. `pine_smart_compile` → compile + error check. Save-free by default; `commit=true` explicitly authorizes a save (result reports `committed_save` + `save_target`)
+6. `pine_get_errors` → read compilation errors
+7. `pine_get_console` → read log.info() output
+8. `pine_get_source` → read current code back, ASCII-armored + fingerprint-verified end to end (defends against UTF-8-as-Latin1 mojibake). WARNING: can be very large for complex scripts
+9. `pine_save` → save the LINKED script; focuses Monaco first (Ctrl+S with chart focus saves the LAYOUT, not the script); blocks the "already exists" replace dialog; audit `pine_list_scripts` after every save
+10. `pine_new` → DISABLED for safety; use TradingView's native "Make a copy", then `pine_open` the copy and verify `editor_linked_title`
 
 ### "Practice trading with replay"
 1. `replay_start` with `date: "2025-03-01"` → enter replay mode
@@ -73,16 +76,21 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `draw_clear` → remove all
 
 ### "Manage alerts"
-- `alert_create` → set price alert (condition: "crossing", "greater_than", "less_than")
-- `alert_list` → view active alerts
-- `alert_delete` → remove alerts
+- `alert_create` → set price alert. The `condition` (crossing / greater_than / less_than) is APPLIED to the form's condition dropdown (result reports `condition_applied` + `condition_verified` against the created alert's server-side type); if it can't be applied the dialog is cancelled and NO alert is created. Opens via the internal alerts widget (`_alertsWidgetDialog`) — the header button / Alt+A do not mount the dialog on TV Desktop. `message` is best-effort (the form's message field lives in a sub-section).
+- `alert_list` → view active alerts (pricealerts REST `list_alerts`)
+- `alert_delete` → delete by `alert_ids` (or `delete_all=true`), VERIFIED by re-listing — an id still present after the call is reported as a failure. Uses `delete_alerts` with a `text/plain` content-type (application/json triggers a rejected CORS preflight)
 
 ### "Navigate the UI"
 - `ui_open_panel` → open/close pine-editor, strategy-tester, watchlist, alerts, trading
 - `ui_click` → click buttons by aria-label, text, or data-name
-- `layout_switch` → load a saved layout by name
+- `layout_switch` → load a saved layout by name via in-page URL navigation (preserves the CDP binding; `loadChartFromServer` is a silent no-op on TV Desktop 3.3.x). Navigation DISCARDS unsaved layout changes in the current tab (TV behavior)
 - `ui_fullscreen` → toggle fullscreen
 - `capture_screenshot` → take a screenshot (regions: "full", "chart", "strategy_tester")
+
+### "Work across tabs"
+- `tab_list` → list open chart tabs (index, id, chart_id)
+- `tab_switch` → front a tab AND re-point the CDP WebSocket to it (verified from inside the new binding). All subsequent tools act on it
+- `tab_bind` → re-point CDP to a tab WITHOUT fronting it (sticky across reconnects until it closes or another bind/switch). Identify by index, chart_id, or target id. (`tab_switch` previously only visually activated a tab while every subsequent call silently ran on the OLD one.)
 
 ### "TradingView isn't running"
 - `tv_launch` → auto-detect (incl. Windows Store/MSIX installs) and launch TradingView with CDP on Mac/Win/Linux. Reuses an already-CDP-enabled instance; REFUSES to touch a running non-CDP instance (launching over it cannot enable the port) unless `kill_existing=true`
@@ -130,4 +138,17 @@ These tools can return large payloads. Follow these rules to avoid context bloat
 Claude Code ←→ MCP Server (stdio) ←→ CDP (localhost:9222) ←→ TradingView Desktop (Electron)
 ```
 
-Pine graphics path: `study._graphics._primitivesCollection.dwglines.get('lines').get(false)._primitivesDataById`
+Pine graphics path: `study._graphics._primitivesCollection.dwglines.get('lines').get(false)._primitivesDataById`. Primitive `x` values are ordinals into the study's `_graphics._indexes` table (NOT chart indices); resolve to time via that table then the bar series' own timestamps (exact) or `timeScale().indexToUserTime`. `xloc.bar_time` drawings live in the `.get(true)` bucket (the `data_get_pine_*` tools read both).
+
+## By-design register (confirmed 2026-07-15 — no code fix owed)
+
+These are TradingView-platform limitations, not tool defects. Documented so they are not re-investigated:
+
+- **`draw_clear` skips locked shapes** — TradingView's `removeAllShapes()` does not remove locked drawings.
+- **`data_get_indicator` is unusable on protected/encrypted studies** — inputs are encoded blobs; use `data_get_study_values` for current values.
+- **Alert actual-firing is unobservable by any tool** — alerts run server-side on creation-time snapshots; `last_fired` in `alert_list` is the only signal.
+- **`symbol_info` lacks a back-adjustment flag** — TradingView does not expose continuous-contract back-adjustment state.
+- **`layout_switch` / URL navigation discards unsaved layout changes** in the current tab (TV behavior — save the layout first if it matters).
+- **`alert_create` / `alert_delete` remain DOM/REST (no `_alertService` API)** — `window.TradingViewApi._alertService` exposes no enumerable methods on TV Desktop; alerts go through the alerts-widget form + the pricealerts REST endpoints.
+- **`watchlist_get` / `watchlist_add` remain DOM-fallback** — TV Desktop's internal `watchlist()` API is unimplemented and no REST endpoint exists (commit `9274ff3`); tagged `dom_fallback`.
+- **`scripts/pine_pull.js` / `pine_push.js` fiber-tree traversal is fragility-prone** — the React-fiber Monaco finder can break on a TradingView front-end update; `pine_push.js` now carries the save-target guard (row A5) but the traversal itself is inherent to CDP-driving a closed app.

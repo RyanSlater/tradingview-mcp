@@ -2,6 +2,7 @@
  * Core health/discovery/launch logic.
  */
 import { getClient, getTargetInfo, evaluate } from '../connection.js';
+import { getEditorPresentation } from './pine.js';
 import { existsSync } from 'fs';
 import { execSync, spawn } from 'child_process';
 
@@ -98,6 +99,9 @@ export async function uiState() {
       ui.right_panel = { open: !!(right && right.offsetWidth > 50), width: right ? right.offsetWidth : 0 };
       var monacoEl = document.querySelector('.monaco-editor.pine-editor-monaco');
       ui.pine_editor = { open: !!monacoEl, width: monacoEl ? monacoEl.offsetWidth : 0, height: monacoEl ? monacoEl.offsetHeight : 0 };
+      // presentation (docked/overlay/hidden/closed) is merged in from
+      // getEditorPresentation() by the caller — the overlay state renders the
+      // docked selector 0x0, which used to read as "closed" here (A3).
       var stratPanel = document.querySelector('[data-name="backtesting"]') || document.querySelector('[class*="strategyReport"]');
       ui.strategy_tester = { open: !!(stratPanel && stratPanel.offsetParent) };
       var widgetbar = document.querySelector('[data-name="widgetbar-wrap"]');
@@ -155,6 +159,21 @@ export async function uiState() {
       return ui;
     })()
   `);
+
+  // A3: surface the editor presentation. In the overlay (pine-dialog) state
+  // the docked selector is absent/0x0 and every pine_* tool used to fail
+  // opaquely — now the state is named and the Monaco finder binds it.
+  try {
+    const pres = await getEditorPresentation();
+    if (state && pres) {
+      state.pine_editor = Object.assign({}, state.pine_editor, {
+        presentation: pres.presentation,
+        open: pres.presentation === 'docked' || pres.presentation === 'overlay',
+        width: pres.width ?? state.pine_editor?.width ?? 0,
+        height: pres.height ?? state.pine_editor?.height ?? 0,
+      });
+    }
+  } catch { /* presentation is best-effort enrichment */ }
 
   return { success: true, ...state };
 }

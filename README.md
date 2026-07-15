@@ -215,7 +215,7 @@ Claude reads [`CLAUDE.md`](CLAUDE.md) automatically when working in this project
 | "Draw a level at 24500" | `draw_shape` (horizontal_line) |
 | "Take a screenshot" | `capture_screenshot` |
 
-## Tool Reference (78 MCP tools)
+## Tool Reference (81 MCP tools)
 
 ### Chart Reading
 
@@ -302,12 +302,14 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 |------|-------------|
 | `draw_shape` | Draw horizontal_line, trend_line, rectangle, text |
 | `draw_list` / `draw_remove_one` / `draw_clear` | Manage drawings |
-| `alert_create` / `alert_list` / `alert_delete` | Manage price alerts |
+| `alert_create` / `alert_list` / `alert_delete` | Manage price alerts (`alert_create` applies the requested condition; `alert_delete` deletes by id and verifies by re-listing) |
 | `capture_screenshot` | Screenshot (regions: full, chart, strategy_tester) |
 | `batch_run` | Run action across multiple symbols/timeframes |
 | `watchlist_get` / `watchlist_add` | Read/modify watchlist |
-| `layout_list` / `layout_switch` | Manage saved layouts |
+| `layout_list` / `layout_switch` | Manage saved layouts (`layout_switch` navigates in-page — preserves the CDP binding) |
 | `ui_open_panel` / `ui_click` / `ui_evaluate` | UI automation |
+| `tab_list` / `tab_new` / `tab_close` / `tab_switch` / `tab_bind` | Multi-tab control; `tab_switch`/`tab_bind` re-point the CDP WebSocket to the chosen tab so subsequent tools act on it |
+| `pine_open` / `pine_neutralize_buffer` | `pine_open` (relink=true) drives TradingView's native Open flow to relink the save target; `pine_neutralize_buffer` clears a dirty buffer without saving |
 | `tv_launch` / `tv_health_check` / `tv_discover` | Connection management (`tv_launch` detects MSIX installs, reuses a CDP-enabled instance, and refuses to kill a running non-CDP instance unless `kill_existing=true`) |
 
 ## Context Management
@@ -344,7 +346,9 @@ The key flag: `--remote-debugging-port=9222`
 npm test
 ```
 
-34 tests covering: Pine Script static analysis, server-side compilation, CLI routing, exit-code semantics, and the pine_new safety refusal.
+**Offline** (no TradingView needed): `npm run test:unit` (34 tests) and `npm run test:regress` (64 tests — per-defect regression assertions + the save-target/coercion safety guards). The regression suite is the fix-verifying suite: the live e2e smoke tests pass regardless of tool correctness, so correctness lives in `tests/regress.test.js`.
+
+**Live** (requires TradingView on `--remote-debugging-port=9222`): `TV_E2E_ALLOW_LIVE=1 npm run test:e2e`. The e2e suite drives a real session and is gated behind that env var — front a throwaway chart/layout first (it changes the active chart's symbol/timeframe and opens the Pine editor).
 
 ## Architecture
 
@@ -352,7 +356,7 @@ npm test
 Claude Code  ←→  MCP Server (stdio)  ←→  CDP (port 9222)  ←→  TradingView Desktop (Electron)
 ```
 
-- **Transport**: MCP over stdio (79 tools) + CLI (`tv` command, 30 commands with 66 subcommands)
+- **Transport**: MCP over stdio (81 tools) + CLI (`tv` command, 30 commands with 66 subcommands)
 - **Connection**: Chrome DevTools Protocol on localhost:9222
 - **Streaming**: Poll-and-diff loop with deduplication, JSONL output to stdout
 - **No dependencies** beyond `@modelcontextprotocol/sdk` and `chrome-remote-interface`
