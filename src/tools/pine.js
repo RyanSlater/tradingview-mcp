@@ -62,7 +62,7 @@ export function registerPineTools(server) {
     relink: z.boolean().optional().describe('Drive the native Open flow so the save target RELINKS to this script (default true). false = buffer-only load, save target unchanged.'),
   }, async ({ name, exact, relink }) => {
     try { return jsonResult(await core.openScript({ name, exact, relink })); }
-    catch (err) { return jsonResult({ success: false, source: 'internal_api', error: err.message }, true); }
+    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('pine_neutralize_buffer', 'Disarm a dirty editor buffer WITHOUT saving: re-pastes the LINKED script\'s own saved source so content-equality clears the "Unsaved version" flag (proven 2026-07-11). Run this after ANY tv_launch relaunch (TradingView session-restore resurrects dirty buffers) and before save-capable operations when the buffer state is untrusted. Buffer-only changes are discarded by design. Refuses when the linked title is unreadable or ambiguous (use pine_open with relink=true instead).', {}, async () => {

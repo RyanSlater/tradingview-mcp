@@ -1,11 +1,17 @@
 import { z } from 'zod';
 import { jsonResult } from './_format.js';
 import * as core from '../core/health.js';
+import { captureBuildInfo } from '../build-info.js';
+
+function serverBuildFields() {
+  const b = captureBuildInfo();
+  return { server_build: b.build, server_started: b.started };
+}
 
 export function registerHealthTools(server) {
-  server.tool('tv_health_check', 'Check CDP connection to TradingView and return current chart state', {}, async () => {
+  server.tool('tv_health_check', 'Check CDP connection to TradingView and return current chart state. Also reports server_build/server_started — the git build this server process loaded at spawn (a long-lived process does NOT pick up repo updates until restarted).', {}, async () => {
     try { return jsonResult(await core.healthCheck()); }
-    catch (err) { return jsonResult({ success: false, error: err.message, hint: 'TradingView is not running with CDP enabled. Use the tv_launch tool to start it automatically.' }, true); }
+    catch (err) { return jsonResult({ success: false, ...serverBuildFields(), error: err.message, hint: 'TradingView is not running with CDP enabled. Use the tv_launch tool to start it automatically.' }, true); }
   });
 
   server.tool('tv_discover', 'Report which known TradingView API paths are available and their methods', {}, async () => {

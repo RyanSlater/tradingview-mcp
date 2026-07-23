@@ -1989,7 +1989,7 @@ export async function openScript({ name, exact = false, relink = true }) {
     match_type: match.match_type,
     method: 'buffer_load',
     lines: loaded.lines,
-    source: 'internal_api',
+    source: 'pine_facade',
     opened: true,
     editor_linked_title: linkedTitle,
     save_target_relinked: false,
@@ -2109,7 +2109,7 @@ export async function listScripts() {
     success: true,
     scripts: scripts?.scripts || [],
     count: scripts?.scripts?.length || 0,
-    source: 'internal_api',
+    source: 'pine_facade',
     error: scripts?.error,
   };
 }

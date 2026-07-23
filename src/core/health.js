@@ -3,6 +3,7 @@
  */
 import { getClient, getTargetInfo, evaluate } from '../connection.js';
 import { getEditorPresentation } from './pine.js';
+import { captureBuildInfo } from '../build-info.js';
 import { existsSync } from 'fs';
 import { execSync, spawn } from 'child_process';
 
@@ -30,9 +31,12 @@ export async function healthCheck() {
     })()
   `);
 
+  const buildInfo = captureBuildInfo();
   return {
     success: true,
     cdp_connected: true,
+    server_build: buildInfo.build,
+    server_started: buildInfo.started,
     target_id: target.id,
     target_url: target.url,
     target_title: target.title,

@@ -14,6 +14,11 @@ import { registerWatchlistTools } from './tools/watchlist.js';
 import { registerUiTools } from './tools/ui.js';
 import { registerPaneTools } from './tools/pane.js';
 import { registerTabTools } from './tools/tab.js';
+import { captureBuildInfo } from './build-info.js';
+
+// Stamp the build at spawn: a capture deferred to the first health call could
+// read a NEWER on-disk hash than the code this process actually loaded.
+captureBuildInfo();
 
 const server = new McpServer(
   {
