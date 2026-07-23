@@ -19,6 +19,7 @@
 // ============================================================================
 import CDP from 'chrome-remote-interface';
 import { readFileSync } from 'fs';
+import { FIND_MONACO } from '../src/core/pine.js';
 
 const args = process.argv.slice(2);
 const COMMIT = args.includes('--commit');
@@ -30,14 +31,14 @@ if (COMMIT && !EXPECT_TARGET) {
   process.exit(2);
 }
 
-// F-B8 phantom-save gate (2026-07-22): this script's FIND_MONACO below still
-// blindly binds getEditors()[0] and has NO pine-facade server-side save
-// verification. In the split-panel presentation that finder can bind a detached
-// off-DOM model, so a "save" no-ops server-side while the in-page fingerprint
-// round-trips self-consistently (two live scripts were destroyed by silent
-// saves). Until R1+R2 from src/core/pine.js are ported here, refuse to commit.
+// F-B8 phantom-save gate (2026-07-22): the finder is now the canonical
+// instance-binding FIND_MONACO from src/core/pine.js (R1 ported — binds the
+// VISIBLE editor's own instance, refuses on ambiguity), but this script still
+// has NO pine-facade server-side save verification (R2). A committed save
+// here could still report success while the server slot stays stale, so
+// --commit remains refused. Use the MCP tools for saves.
 if (COMMIT) {
-  console.error('Refusing --commit: pine_push.js is NOT phantom-save-safe (blind getEditors()[0] finder, no server-side verification — F-B8/F-B1, live incident 2026-07-22). Use the MCP tools instead: pine_smart_compile(commit=true) or pine_save, which bind the VISIBLE editor instance and verify the save against pine-facade. Save-free push (omit --commit) still works.');
+  console.error('Refusing --commit: pine_push.js has no server-side save verification (R2 unported — F-B8/F-B1, live incident 2026-07-22). Use the MCP tools instead: pine_smart_compile(commit=true) or pine_save, which verify the save against pine-facade. Save-free push (omit --commit) still works.');
   process.exit(2);
 }
 
@@ -56,7 +57,19 @@ async function evaluate(expression) {
   return result?.value;
 }
 
-const FIND_MONACO = `(function(){var cont=null;var tagged=document.querySelectorAll(".monaco-editor.pine-editor-monaco");for(var t2=0;t2<tagged.length;t2++){if(tagged[t2].offsetParent!==null){cont=tagged[t2];break}}if(!cont){var all=document.querySelectorAll(".monaco-editor");for(var a=0;a<all.length;a++){if(all[a].offsetParent===null)continue;if(all[a].closest('[role="dialog"],[class*="dialog"],[data-dialog-name]')){cont=all[a];break}}}if(!cont&&tagged.length>0)cont=tagged[0];if(!cont)return null;var el=cont;var fk;for(var i=0;i<20;i++){if(!el)break;fk=Object.keys(el).find(function(k){return k.startsWith("__reactFiber$")});if(fk)break;el=el.parentElement}if(!fk)return null;var cur=el[fk];for(var d=0;d<15;d++){if(!cur)break;if(cur.memoizedProps&&cur.memoizedProps.value&&cur.memoizedProps.value.monacoEnv){var env=cur.memoizedProps.value.monacoEnv;if(env.editor&&typeof env.editor.getEditors==="function"){var eds=env.editor.getEditors();if(eds.length>0)return{editor:eds[0],env:env}}}cur=cur.return}return null})()`;
+// Guard 0 (F-B8 port, 2026-07-22): the canonical finder must bind cleanly
+// BEFORE anything is written — a binding refusal here is the split-panel
+// phantom state, and a blind write would land in a detached model.
+const bindProbe = await evaluate(`(function(){ var m = ${FIND_MONACO}; if (!m) return { state: 'not_found' }; if (m.error) return { state: 'refused', error: m.error }; return { state: 'ok', bind_mode: m.bind.mode }; })()`);
+if (!bindProbe || bindProbe.state === 'not_found') {
+  console.error('No Pine editor Monaco container found — open the Pine Editor first.');
+  await c.close(); process.exit(1);
+}
+if (bindProbe.state === 'refused') {
+  console.error(`Monaco instance binding refused (${bindProbe.error}) — multiple editor instances hold different models (split-panel/phantom state, F-B8/F-B1). Refusing to write to an arbitrary one.`);
+  await c.close(); process.exit(2);
+}
+console.log(`Monaco bound: ${bindProbe.bind_mode}`);
 
 const READ_HEADER = `(function(){function fh(scope){if(!scope)return null;var cands=scope.querySelectorAll('h2[class*="label"],[class*="headerTitles"] h2,[data-name="pine-editor-title"]');for(var i=0;i<cands.length;i++){if(cands[i].offsetParent!==null&&cands[i].textContent.trim())return cands[i]}return null}var el=document.querySelector("h2.label-k49p41Es");if(el&&el.offsetParent===null)el=null;if(!el)el=fh(document.querySelector('[class*="pine-editor"]'));if(!el)el=fh(document);return el?el.textContent.trim():null})()`;
 
@@ -88,19 +101,19 @@ function checksum(v) { let s = 0, n = 0; for (let i = 0; i < v.length; i++) { co
 const CHUNK = 30000;
 let set;
 if (src.length <= CHUNK) {
-  set = await evaluate(`(function(){var m=${FIND_MONACO};if(!m)return false;m.editor.setValue(${toAsciiJson(src)});return true})()`);
+  set = await evaluate(`(function(){var m=${FIND_MONACO};if(!m||m.error)return false;m.editor.setValue(${toAsciiJson(src)});return true})()`);
 } else {
   await evaluate('window.__tvmcp_push_stage = []; true');
   for (let off = 0; off < src.length; off += CHUNK) {
     const ok = await evaluate(`(function(){window.__tvmcp_push_stage.push(${toAsciiJson(src.slice(off, off + CHUNK))});return window.__tvmcp_push_stage.length})()`);
     if (!ok) { console.error(`Chunked staging failed at offset ${off}`); await c.close(); process.exit(1); }
   }
-  set = await evaluate(`(function(){var m=${FIND_MONACO};var staged=(window.__tvmcp_push_stage||[]).join('');delete window.__tvmcp_push_stage;if(!m)return false;m.editor.setValue(staged);return true})()`);
+  set = await evaluate(`(function(){var m=${FIND_MONACO};var staged=(window.__tvmcp_push_stage||[]).join('');delete window.__tvmcp_push_stage;if(!m||m.error)return false;m.editor.setValue(staged);return true})()`);
 }
 if (!set) { console.error('Could not inject into Pine editor'); await c.close(); process.exit(1); }
 // Fingerprint-verify the buffer landed byte-exact (LF-normalized, Monaco CRLF→LF).
 const CHECKSUM_JS = `function __cs(v){var s=0,n=0;for(var i=0;i<v.length;i++){var cc=v.charCodeAt(i);s=(s+cc*((i%97)+1))%4294967291;if(cc>127)n++;}return{sum32:s,non_ascii:n,chars:v.length};}`;
-const bufFp = await evaluate(`(function(){${CHECKSUM_JS}var m=${FIND_MONACO};if(!m)return null;return __cs(m.editor.getValue());})()`);
+const bufFp = await evaluate(`(function(){${CHECKSUM_JS}var m=${FIND_MONACO};if(!m||m.error)return null;return __cs(m.editor.getValue());})()`);
 const wantFp = checksum(src.replace(/\r\n/g, '\n'));
 if (!bufFp || bufFp.chars !== wantFp.chars || bufFp.sum32 !== wantFp.sum32) {
   console.error(`Buffer fingerprint MISMATCH after injection (want chars:${wantFp.chars}/sum32:${wantFp.sum32}, got chars:${bufFp?.chars}/sum32:${bufFp?.sum32}). The buffer may be corrupt — refusing to compile/save. Nothing saved.`);
@@ -139,7 +152,7 @@ console.log(`Clicked: ${clicked.clicked}${clicked.committed_save ? ` (SAVE COMMI
 
 // Wait then check errors
 await new Promise(r => setTimeout(r, 3000));
-const errors = await evaluate(`(function(){var m=${FIND_MONACO};if(!m)return[];var model=m.editor.getModel();if(!model)return[];var markers=m.env.editor.getModelMarkers({resource:model.uri});return markers.map(function(mk){return{line:mk.startLineNumber,msg:mk.message}})})()`) || [];
+const errors = await evaluate(`(function(){var m=${FIND_MONACO};if(!m||m.error)return[];var model=m.editor.getModel();if(!model)return[];var markers=m.env.editor.getModelMarkers({resource:model.uri});return markers.map(function(mk){return{line:mk.startLineNumber,msg:mk.message}})})()`) || [];
 
 if (errors.length === 0) {
   console.log('✅ Compiled clean — 0 errors');

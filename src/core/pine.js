@@ -140,8 +140,15 @@ export const FIND_MONACO = `
   })()
 `;
 
-// Shared refusal text for a failed/ambiguous instance binding.
+// Shared refusal text for a failed/ambiguous instance binding. Only the
+// ambiguity/detached codes are the F-B8 phantom state — a plain "not found"
+// is usually just a closed editor, and blaming the phantom there sends a
+// debugger down the wrong path (review finding m5, 2026-07-22).
 function bindErrorMessage(tool, code) {
+  const phantomState = typeof code === 'string' && /monaco_binding_(ambiguous_|no_attached_editor)/.test(code);
+  if (!phantomState) {
+    return `${tool} refused: ${code} — the Pine editor buffer could not be read or bound (editor closed/collapsed, no Monaco instance yet, or the in-page evaluation failed). This is NOT the split-panel phantom state. Open or expand the Pine Editor (ui_open_panel panel='pine-editor'), then retry.`;
+  }
   return `${tool} refused: ${code} — the live Monaco editor instances could not be safely bound to the visible Pine editor (split-panel/detached phantom state, F-B8/F-B1 family, live incident 2026-07-22). Reading or writing an arbitrary instance risks fingerprint-clean writes to an off-DOM model while the real editor and the server slot stay stale. Recover: dock the Pine editor into a single visible presentation (or close and reopen the editor panel), then retry.`;
 }
 
@@ -1125,6 +1132,9 @@ async function guardPostSaveDialogs() {
 // decideSaveVerification (exported above, unit-tested).
 
 const PINE_FACADE = 'https://pine-facade.tradingview.com/pine-facade';
+// Live-calibrated 2026-07-22 (guarded save cycle on a throwaway slot, split-panel
+// presentation): pine-facade reflected both committed saves on poll 1-2 (~0.7-1.5s),
+// so the 8s window carries >5x margin before a genuine save reads as unverified.
 const SAVE_VERIFY_TIMEOUT_MS = 8000;
 const SAVE_VERIFY_POLL_MS = 700;
 
