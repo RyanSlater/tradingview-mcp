@@ -27,7 +27,59 @@ import { evaluate, evaluateAsync, getClient } from '../connection.js';
 // "Monaco not found" (chip task_c2daa67c; screenshots 2026-07-14).
 // Search order: visible pine-tagged container → visible Monaco hosted in a
 // dialog → hidden pine-tagged container (legacy behavior, still bindable).
-const FIND_MONACO = `
+//
+// Instance binding (F-B8/F-B1 phantom-buffer fix, 2026-07-22): finding the
+// container is NOT enough. env.editor.getEditors() is Monaco's global
+// registry in creation order, and this finder used to return editors[0]
+// unconditionally — in the right-side split-panel presentation that was a
+// DETACHED, off-DOM editor instance: set_source/get_source round-tripped
+// self-consistently against the phantom model while the VISIBLE editor kept
+// stale content, and a subsequent "save" click no-opped server-side yet
+// reported committed_save:true (live incident 2026-07-22, RT v1.1.1 deploy).
+// The finder now binds the instance whose getDomNode() IS the found
+// container (or the sole attached/visible instance), and REFUSES with a
+// structured { error } when the candidate instances hold different models —
+// callers surface that instead of silently writing to an arbitrary buffer.
+
+// Pure in-page decision function — exported so tests can exercise it in Node.
+// facts: [{ matches, attached, visible, modelId }], one per editor instance.
+export const PICK_EDITOR_JS = `function __tvmcpPickEditor(facts) {
+  if (!facts || facts.length === 0) return { error: 'no_editors' };
+  function sharedModel(idx) {
+    var id = facts[idx[0]].modelId;
+    if (!id) return false;
+    for (var i = 1; i < idx.length; i++) { if (facts[idx[i]].modelId !== id) return false; }
+    return true;
+  }
+  function firstVisible(idx) {
+    for (var i = 0; i < idx.length; i++) { if (facts[idx[i]].visible) return idx[i]; }
+    return idx[0];
+  }
+  var matched = [], visible = [], attached = [];
+  for (var i = 0; i < facts.length; i++) {
+    if (facts[i].attached && facts[i].matches) matched.push(i);
+    if (facts[i].attached && facts[i].visible) visible.push(i);
+    if (facts[i].attached) attached.push(i);
+  }
+  if (matched.length === 1) return { index: matched[0], mode: 'container_match' };
+  if (matched.length > 1) {
+    if (sharedModel(matched)) return { index: firstVisible(matched), mode: 'container_match_shared_model' };
+    return { error: 'ambiguous_container_match' };
+  }
+  if (visible.length === 1) return { index: visible[0], mode: 'visible_fallback' };
+  if (visible.length > 1) {
+    if (sharedModel(visible)) return { index: visible[0], mode: 'visible_shared_model' };
+    return { error: 'ambiguous_visible_editors' };
+  }
+  if (attached.length === 1) return { index: attached[0], mode: 'attached_fallback' };
+  if (attached.length > 1) {
+    if (sharedModel(attached)) return { index: attached[0], mode: 'attached_shared_model' };
+    return { error: 'ambiguous_attached_editors' };
+  }
+  return { error: 'no_attached_editor' };
+}`;
+
+export const FIND_MONACO = `
   (function findMonacoEditor() {
     var container = null;
     var tagged = document.querySelectorAll('.monaco-editor.pine-editor-monaco');
@@ -52,21 +104,46 @@ const FIND_MONACO = `
       el = el.parentElement;
     }
     if (!fiberKey) return null;
+    var env = null;
     var current = el[fiberKey];
     for (var d = 0; d < 15; d++) {
       if (!current) break;
       if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
-        var env = current.memoizedProps.value.monacoEnv;
-        if (env.editor && typeof env.editor.getEditors === 'function') {
-          var editors = env.editor.getEditors();
-          if (editors.length > 0) return { editor: editors[0], env: env };
+        var cand = current.memoizedProps.value.monacoEnv;
+        if (cand.editor && typeof cand.editor.getEditors === 'function' && cand.editor.getEditors().length > 0) {
+          env = cand;
+          break;
         }
       }
       current = current.return;
     }
-    return null;
+    if (!env) return null;
+    var editors = env.editor.getEditors();
+    ${PICK_EDITOR_JS}
+    var facts = [];
+    for (var e = 0; e < editors.length; e++) {
+      var f = { matches: false, attached: false, visible: false, modelId: null };
+      try {
+        var dom = typeof editors[e].getDomNode === 'function' ? editors[e].getDomNode() : null;
+        f.attached = !!(dom && document.contains(dom));
+        f.visible = !!(f.attached && dom.offsetParent !== null && dom.offsetHeight > 0 && dom.offsetWidth > 0);
+        f.matches = !!(dom && (dom === container || dom.contains(container) || container.contains(dom)));
+        var mdl = typeof editors[e].getModel === 'function' ? editors[e].getModel() : null;
+        var mid = mdl ? (mdl.id || (mdl.uri && mdl.uri.toString()) || null) : null;
+        f.modelId = mid ? String(mid).substring(0, 80) : null;
+      } catch (err) {}
+      facts.push(f);
+    }
+    var pick = __tvmcpPickEditor(facts);
+    if (pick.error) return { error: 'monaco_binding_' + pick.error, bind: { editors_seen: editors.length, facts: facts } };
+    return { editor: editors[pick.index], env: env, bind: { mode: pick.mode, index: pick.index, editors_seen: editors.length } };
   })()
 `;
+
+// Shared refusal text for a failed/ambiguous instance binding.
+function bindErrorMessage(tool, code) {
+  return `${tool} refused: ${code} — the live Monaco editor instances could not be safely bound to the visible Pine editor (split-panel/detached phantom state, F-B8/F-B1 family, live incident 2026-07-22). Reading or writing an arbitrary instance risks fingerprint-clean writes to an off-DOM model while the real editor and the server slot stay stale. Recover: dock the Pine editor into a single visible presentation (or close and reopen the editor panel), then retry.`;
+}
 
 // ── Editor-state helper: linked-script title + dirty badge ──
 // The header title (h2.label-k49p41Es as of 2026-07; fallbacks for class-hash
@@ -326,6 +403,117 @@ export function toAsciiJson(str) {
     ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
+// ── Server-side save verification: pure decision logic (F-B8 fix, 2026-07-22) ──
+// A "committed" save can be a lie: with the editor mis-bound (phantom model)
+// the save click lands on a clean visible buffer and the server slot never
+// changes, while every in-page fingerprint stays self-consistent. The only
+// ground truth is pine-facade. These two functions are pure so the verdict
+// logic is unit-testable; the IO wrappers live next to save().
+
+const SAVE_VERIFY_MAX_CANDIDATES = 6;
+
+/** pine-facade versions are STRINGS ("13.0", "2.0" — live-probed 2026-07-22);
+ *  compare numerically per dotted segment so "13.10" > "13.9". */
+export function versionGt(a, b) {
+  if (a == null || b == null) return false;
+  const pa = String(a).split('.').map(n => parseInt(n, 10));
+  const pb = String(b).split('.').map(n => parseInt(n, 10));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const x = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const y = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+/**
+ * Which server scripts must be content-checked after a save: every script
+ * that CHANGED between the pre/post list snapshots (new id, version bump, or
+ * modified-timestamp change) plus the scripts matching the editor-linked
+ * title (covers no-op saves, where nothing changes server-side). Changed
+ * scripts rank first. `pre` may be null (snapshot unavailable) — then only
+ * title matches are checkable.
+ */
+export function computeSaveCandidates({ pre, post, titleMatchIds = [] }) {
+  const havePre = Array.isArray(pre);
+  const preMap = new Map((pre || []).map(s => [s.id, s]));
+  const changed = [];
+  const seen = new Set();
+  if (havePre) {
+    for (const s of (post || [])) {
+      if (!s.id) continue;
+      const p = preMap.get(s.id);
+      const isNew = !p;
+      const bumped = !!p && versionGt(s.version, p.version);
+      const touched = !!p && !bumped && s.modified != null && p.modified != null
+        && String(s.modified) !== String(p.modified);
+      if (isNew || bumped || touched) {
+        changed.push({ id: s.id, version_pre: p ? p.version : null, version_post: s.version ?? null, version_bumped: bumped, is_new: isNew });
+        seen.add(s.id);
+      }
+    }
+  }
+  const titleCands = [];
+  for (const id of titleMatchIds) {
+    if (!id || seen.has(id)) continue;
+    const s = (post || []).find(x => x.id === id);
+    if (!s) continue;
+    const p = havePre ? preMap.get(id) : null;
+    titleCands.push({
+      id,
+      version_pre: p ? p.version : null,
+      version_post: s.version ?? null,
+      version_bumped: !!p && versionGt(s.version, p.version),
+      is_new: havePre ? !p : false,
+    });
+    seen.add(id);
+  }
+  // Changed scripts rank first, but the editor-linked title matches must ALWAYS
+  // survive the cap: with target-anchored verification (decideSaveVerification)
+  // the linked script is the only id that can PROVE a save landed, so unrelated
+  // activity flooding the changed list must never slice it off (F-B8 fix).
+  return [...changed.slice(0, SAVE_VERIFY_MAX_CANDIDATES), ...titleCands.slice(0, SAVE_VERIFY_MAX_CANDIDATES)];
+}
+
+/**
+ * The server_verified verdict: TRUE iff some candidate script's server-side
+ * content fingerprint equals the (LF-normalized) buffer fingerprint captured
+ * before the save. Version data is corroboration, not the criterion — a
+ * no-op save (buffer already equals the slot) verifies with no bump, and the
+ * phantom save (slot still holds the old rev) fails regardless of what the
+ * click reported.
+ */
+export function decideSaveVerification({ bufferFp, candidates = [], contents = [], titleMatchIds = [] }) {
+  const fpEq = (a, b) => !!a && !!b && a.chars === b.chars && a.sum32 === b.sum32;
+  const contentById = new Map(contents.map(c => [c.id, c.fp]));
+  const titleSet = new Set(titleMatchIds);
+  const haveTarget = titleSet.size > 0;
+  let matched = null;
+  let contentMatches = 0;
+  for (const c of candidates) {
+    if (!fpEq(contentById.get(c.id), bufferFp)) continue;
+    contentMatches++;
+    // Target-anchoring (F-B8 phantom-save C1 fix, 2026-07-22): a content match
+    // only proves the save landed if it lands on the EDITOR-LINKED script. When
+    // the linked target id(s) are known, a coincidental match on an unrelated
+    // changed script (boilerplate collision / stray modified-timestamp) must
+    // NOT verify — that is the phantom class one layer down. When the target is
+    // unknown, require an actual write (version bump or new id): a bare
+    // modified-timestamp shift is too weak a signal to trust on its own.
+    if (haveTarget && !titleSet.has(c.id)) continue;
+    if (!haveTarget && !c.version_bumped && !c.is_new) continue;
+    if (!matched || (c.version_bumped && !matched.version_bumped)) matched = c;
+  }
+  return {
+    server_verified: !!matched,
+    matched: matched || null,
+    content_matches: contentMatches,
+    target_anchored: haveTarget,
+    candidates_checked: contents.filter(c => c.fp).length,
+  };
+}
+
 // ── Pure / offline functions ──
 
 export function analyze({ source }) {
@@ -511,6 +699,7 @@ export async function getSource() {
         ${CHECKSUM_JS}
         var m = ${FIND_MONACO};
         if (!m) return null;
+        if (m.error) return { bind_error: m.error, bind: m.bind };
         var v = m.editor.getValue();
         var fp = __tvmcpChecksum(v);
         var armored = JSON.stringify(v).replace(/[\\u007f-\\uffff]/g, function(ch) {
@@ -523,6 +712,7 @@ export async function getSource() {
     if (res === null || res === undefined) {
       throw new Error('Monaco editor found but getValue() returned null.');
     }
+    if (res.bind_error) throw new Error(bindErrorMessage('pine_get_source', res.bind_error));
 
     let source;
     try {
@@ -567,9 +757,10 @@ export async function setSource({ source }) {
     set = await evaluate(`
       (function() {
         var m = ${FIND_MONACO};
-        if (!m) return false;
+        if (!m) return { ok: false, reason: 'monaco_not_found' };
+        if (m.error) return { ok: false, reason: m.error };
         m.editor.setValue(${toAsciiJson(source)});
-        return true;
+        return { ok: true, bind_mode: m.bind.mode };
       })()
     `);
   } else {
@@ -585,14 +776,20 @@ export async function setSource({ source }) {
         var m = ${FIND_MONACO};
         var staged = (window.__tvmcp_stage || []).join('');
         delete window.__tvmcp_stage;
-        if (!m) return false;
+        if (!m) return { ok: false, reason: 'monaco_not_found' };
+        if (m.error) return { ok: false, reason: m.error };
         m.editor.setValue(staged);
-        return true;
+        return { ok: true, bind_mode: m.bind.mode };
       })()
     `);
   }
 
-  if (!set) throw new Error('Monaco found but setValue() failed.');
+  if (!set?.ok) {
+    if (set?.reason && set.reason !== 'monaco_not_found') {
+      throw new Error(bindErrorMessage('pine_set_source', set.reason) + ' Nothing was written.');
+    }
+    throw new Error('Monaco found but setValue() failed.');
+  }
 
   // B1/G3 verification: fingerprint the buffer in-page and compare with the
   // intended source — proves the injection landed byte-exact.
@@ -600,7 +797,7 @@ export async function setSource({ source }) {
     (function() {
       ${CHECKSUM_JS}
       var m = ${FIND_MONACO};
-      if (!m) return null;
+      if (!m || m.error) return null;
       return __tvmcpChecksum(m.editor.getValue());
     })()
   `);
@@ -631,6 +828,7 @@ export async function setSource({ source }) {
     success: true,
     lines_set: source.split('\n').length,
     method,
+    bind_mode: set.bind_mode,
     buffer_verified: true,
     fingerprint: { chars: localFp.chars, non_ascii: localFp.non_ascii, sum32: localFp.sum32 },
     editor_linked_title: state?.linked_title ?? null,
@@ -643,6 +841,23 @@ export async function compile({ commit = false } = {}) {
   if (!editorReady) await throwEditorUnavailable();
 
   const state = await getEditorState().catch(() => null);
+
+  // F-B8: when a save is authorized, capture the pre-save state BEFORE any
+  // click — a commit that cannot be server-verified afterwards is refused
+  // up front rather than reported on faith.
+  let pre = null;
+  if (commit) {
+    pre = await captureSavePreState();
+    if (!pre.ok) {
+      return {
+        success: false,
+        needs_native_open: false,
+        editor_linked_title: state?.linked_title ?? null,
+        error: `commit=true refused before clicking anything: cannot capture a trustworthy pre-save buffer fingerprint (${pre.reason}) — a committed save could not be server-verified. ${bindErrorMessage('pine_compile', pre.reason)}`,
+      };
+    }
+  }
+
   const clicked = await evaluate(compileClickJS(commit ? 'commit' : 'save_free_only'));
 
   if (!clicked?.clicked) {
@@ -689,25 +904,71 @@ export async function compile({ commit = false } = {}) {
     await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Enter', code: 'Enter' });
     await new Promise(r => setTimeout(r, 2000));
     const dlg = await guardPostSaveDialogs();
+    // F-B8: Ctrl+Enter may or may not have saved — the server is the only
+    // ground truth. Verified = the server now holds the buffer content
+    // (a clean buffer verifies trivially via the linked title's slot).
+    const sv = await verifyCommittedSave(pre, state?.linked_title ?? null);
+    if (!sv.server_verified) {
+      return {
+        success: false,
+        button_clicked: 'keyboard_shortcut',
+        committed_save: null,
+        save_target: state?.linked_title ?? null,
+        saved_with_dialog: dlg.saved_with_dialog,
+        server_verified: false,
+        server_verification: sv,
+        error: saveVerifyFailureText('Ctrl+Enter (save-and-add fallback)', sv, state?.linked_title),
+      };
+    }
     return {
       success: true,
       button_clicked: 'keyboard_shortcut',
       committed_save: null,
       save_target: state?.linked_title ?? null,
       saved_with_dialog: dlg.saved_with_dialog,
-      note: 'Ctrl+Enter fallback dispatched — it may have committed a save to the linked script. Audit pine_list_scripts for an unexpected version bump.',
+      server_verified: true,
+      server_verification: sv,
+      note: 'Ctrl+Enter fallback dispatched; the server now holds the buffer content (see server_verification).',
     };
   }
 
   await new Promise(r => setTimeout(r, 2000));
   // Review fix: run the replace/name-dialog guards after a committed_save click.
   const dlg = clicked.committed_save ? await guardPostSaveDialogs() : { saved_with_dialog: false };
+
+  // F-B8: a committed_save click is only believed once pine-facade confirms it.
+  if (clicked.committed_save) {
+    const sv = await verifyCommittedSave(pre, state?.linked_title ?? null);
+    if (!sv.server_verified) {
+      return {
+        success: false,
+        button_clicked: clicked.clicked,
+        committed_save: true,
+        save_target: state?.linked_title ?? null,
+        saved_with_dialog: dlg.saved_with_dialog,
+        server_verified: false,
+        server_verification: sv,
+        error: saveVerifyFailureText(`"${clicked.clicked}" click`, sv, state?.linked_title),
+      };
+    }
+    return {
+      success: true,
+      button_clicked: clicked.clicked,
+      committed_save: true,
+      save_target: state?.linked_title ?? null,
+      saved_with_dialog: dlg.saved_with_dialog,
+      server_verified: true,
+      server_verification: sv,
+      source: 'dom_fallback',
+    };
+  }
+
   return {
     success: true,
     button_clicked: clicked.clicked,
     committed_save: clicked.committed_save,
-    save_target: clicked.committed_save ? (state?.linked_title ?? null) : undefined,
-    saved_with_dialog: clicked.committed_save ? dlg.saved_with_dialog : undefined,
+    save_target: undefined,
+    saved_with_dialog: undefined,
     source: 'dom_fallback',
   };
 }
@@ -720,6 +981,7 @@ export async function getErrors() {
     (function() {
       var m = ${FIND_MONACO};
       if (!m) return [];
+      if (m.error) return { bind_error: m.error };
       var model = m.editor.getModel();
       if (!model) return [];
       var markers = m.env.editor.getModelMarkers({ resource: model.uri });
@@ -728,6 +990,19 @@ export async function getErrors() {
       });
     })()
   `);
+
+  // OWN-1: a binding-ambiguous editor must NOT masquerade as "compiled clean, 0
+  // errors" — the markers could not be read at all. Surface the refusal.
+  if (errors && !Array.isArray(errors) && errors.bind_error) {
+    return {
+      success: false,
+      has_errors: null,
+      error_count: null,
+      errors: [],
+      bind_error: errors.bind_error,
+      error: bindErrorMessage('pine_get_errors', errors.bind_error),
+    };
+  }
 
   return {
     success: true,
@@ -747,6 +1022,7 @@ const FOCUS_VERIFY_JS = `
   (function() {
     var m = ${FIND_MONACO};
     if (!m) return { ok: false, reason: 'monaco_not_found' };
+    if (m.error) return { ok: false, reason: m.error };
     try { m.editor.focus(); } catch(e) {}
     var hasFocus = false;
     try { hasFocus = typeof m.editor.hasTextFocus === 'function' ? m.editor.hasTextFocus() : false; } catch(e) {}
@@ -841,6 +1117,145 @@ async function guardPostSaveDialogs() {
   return { saved_with_dialog: !!dialogHandled };
 }
 
+// ── Server-side save verification: IO wrappers (F-B8 fix, 2026-07-22) ──
+// After ANY committed save, pine-facade (the server) must hold the buffer's
+// content — the DOM click result and every in-page fingerprint are not
+// evidence (live incident 2026-07-22: committed_save:true, has_errors:false,
+// server slot untouched). Pure verdict logic: computeSaveCandidates /
+// decideSaveVerification (exported above, unit-tested).
+
+const PINE_FACADE = 'https://pine-facade.tradingview.com/pine-facade';
+const SAVE_VERIFY_TIMEOUT_MS = 8000;
+const SAVE_VERIFY_POLL_MS = 700;
+
+// One saved-scripts list snapshot via the page (session cookies), cache-bypassed.
+async function fetchScriptListSnapshot() {
+  return evaluateAsync(`
+    fetch('${PINE_FACADE}/list/?filter=saved', { credentials: 'include', cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (!Array.isArray(data)) return { error: 'pine-facade returned unexpected data' };
+        return { scripts: data.map(function(s) {
+          return { id: s.scriptIdPart || null, name: s.scriptName || null, title: s.scriptTitle || null, version: s.version || null, modified: s.modified || null };
+        }) };
+      })
+      .catch(function(e) { return { error: e.message }; })
+  `).catch(e => ({ error: e.message }));
+}
+
+function titleMatchIdsFrom(scripts, linkedTitle) {
+  if (!Array.isArray(scripts) || !linkedTitle) return [];
+  const t = norm(linkedTitle);
+  return scripts
+    .filter(s => (s.name && norm(s.name) === t) || (s.title && norm(s.title) === t))
+    .map(s => s.id)
+    .filter(Boolean);
+}
+
+/**
+ * Captures everything verification needs BEFORE the save action fires:
+ * the BOUND buffer's LF-normalized fingerprint and a pre-save list snapshot.
+ * Returns { ok:false, reason } when the buffer cannot be trusted (binding
+ * refused) — commit paths must refuse to save in that state.
+ */
+async function captureSavePreState() {
+  const buf = await evaluate(`
+    (function() {
+      ${CHECKSUM_JS}
+      var m = ${FIND_MONACO};
+      if (!m) return { error: 'monaco_not_found' };
+      if (m.error) return { error: m.error };
+      return { fp: __tvmcpChecksum(m.editor.getValue().replace(/\\r\\n/g, '\\n')), bind_mode: m.bind.mode };
+    })()
+  `).catch(e => ({ error: e.message }));
+  if (!buf || buf.error) return { ok: false, reason: buf?.error || 'buffer unreadable' };
+  // M3: the pre-save list is the ONLY change-detection baseline; a single
+  // transient facade hiccup here — combined with a first/unlinked save (no
+  // title anchor) — would leave a genuinely successful save unverifiable.
+  // Retry once before accepting a null baseline.
+  let list = await fetchScriptListSnapshot();
+  if (list?.error || !list?.scripts) list = await fetchScriptListSnapshot();
+  return {
+    ok: true,
+    buffer_fp: buf.fp,
+    bind_mode: buf.bind_mode,
+    pre_scripts: list?.scripts || null,
+    pre_list_error: list?.error,
+  };
+}
+
+// LF-normalized server-content fingerprints for a batch of script ids.
+async function fetchContentsFingerprints(ids) {
+  if (!ids.length) return [];
+  const res = await evaluateAsync(`
+    (function() {
+      ${CHECKSUM_JS}
+      var ids = ${JSON.stringify(ids)};
+      return Promise.all(ids.map(function(id) {
+        // Raw id concatenation (NOT encodeURIComponent): pine-facade routes on a
+        // literal ';' in the id path segment (USER;<hex>) — the form every other
+        // /pine-facade/get call site here uses and the live server confirms;
+        // percent-encoding ';' to %3B diverged from that proven path (F-B8 C2 fix).
+        return fetch('${PINE_FACADE}/get/' + id + '/last', { credentials: 'include', cache: 'no-store' })
+          .then(function(r) { return r.json(); })
+          .then(function(data) {
+            var src = (data && typeof data.source === 'string') ? data.source.replace(/\\r\\n/g, '\\n') : null;
+            return { id: id, fp: src === null ? null : __tvmcpChecksum(src) };
+          })
+          .catch(function() { return { id: id, fp: null }; });
+      }));
+    })()
+  `).catch(() => null);
+  return Array.isArray(res) ? res : [];
+}
+
+/**
+ * Polls pine-facade until some saved script's server content equals the
+ * pre-captured buffer fingerprint (or the timeout lapses). Callers set
+ * success=false when server_verified is false — a save that does not verify
+ * is reported as NOT saved.
+ */
+async function verifyCommittedSave(preState, linkedTitle) {
+  const t0 = Date.now();
+  let last = null;
+  let polls = 0;
+  for (;;) {
+    polls++;
+    const list = await fetchScriptListSnapshot();
+    if (list?.scripts) {
+      const titleIds = titleMatchIdsFrom(list.scripts, linkedTitle);
+      const candidates = computeSaveCandidates({
+        pre: preState.pre_scripts,
+        post: list.scripts,
+        titleMatchIds: titleIds,
+      });
+      const contents = await fetchContentsFingerprints(candidates.map(c => c.id));
+      last = { ...decideSaveVerification({ bufferFp: preState.buffer_fp, candidates, contents, titleMatchIds: titleIds }), list_error: undefined };
+      if (last.server_verified) break;
+    } else {
+      last = { server_verified: false, matched: null, content_matches: 0, candidates_checked: 0, list_error: list?.error || 'saved-scripts list unavailable' };
+    }
+    if (Date.now() - t0 >= SAVE_VERIFY_TIMEOUT_MS) break;
+    await new Promise(r => setTimeout(r, SAVE_VERIFY_POLL_MS));
+  }
+  return {
+    server_verified: !!last?.server_verified,
+    method: 'pine_facade',
+    matched_script: last?.matched || null,
+    content_matches: last?.content_matches ?? 0,
+    candidates_checked: last?.candidates_checked ?? 0,
+    polls,
+    buffer_fingerprint: preState.buffer_fp,
+    pre_list_available: Array.isArray(preState.pre_scripts),
+    error: last?.list_error,
+  };
+}
+
+// Consistent failure text for an unverified committed save.
+function saveVerifyFailureText(action, sv, saveTarget) {
+  return `${action} was dispatched and reported by the UI, but the save could NOT be verified server-side: after ${sv.polls} pine-facade poll(s), no saved script holds the buffer's content (fingerprint chars:${sv.buffer_fingerprint?.chars}, sum32:${sv.buffer_fingerprint?.sum32}; candidates content-checked: ${sv.candidates_checked}${sv.error ? `; facade error: ${sv.error}` : ''}). Treat this save as NOT LANDED (phantom-save class, F-B8 2026-07-22 — the editor buffer can be bound to a detached model while the visible editor and the server slot stay stale). Recovery: verify the visible editor holds the intended source (clipboard round-trip), save via the visible "Save script" button or manually in TradingView, then confirm with pine_list_scripts that "${saveTarget ?? 'the intended script'}" bumped its version.`;
+}
+
 export async function save() {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
@@ -857,7 +1272,14 @@ export async function save() {
   // Focus Monaco AND verify focus landed in a visible editor before Ctrl+S.
   const focus = await evaluate(FOCUS_VERIFY_JS);
   if (!focus?.ok) {
-    throw new Error(`pine_save refused: could not confirm keyboard focus is in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}). Dispatching Ctrl+S without verified editor focus risks TradingView's save-LAYOUT hotkey firing instead of a script save. Open/expand the Pine editor and retry.`);
+    throw new Error(`pine_save refused: could not confirm keyboard focus is in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}${focus?.reason ? `, reason=${focus.reason}` : ''}). Dispatching Ctrl+S without verified editor focus risks TradingView's save-LAYOUT hotkey firing instead of a script save. Open/expand the Pine editor and retry.`);
+  }
+
+  // F-B8: capture the bound-buffer fingerprint + list snapshot BEFORE the
+  // save so the result can be verified against the server afterwards.
+  const pre = await captureSavePreState();
+  if (!pre.ok) {
+    throw new Error(`pine_save refused before dispatching Ctrl+S: cannot capture a trustworthy pre-save buffer fingerprint (${pre.reason}) — the save could not be server-verified. ${bindErrorMessage('pine_save', pre.reason)}`);
   }
 
   const c = await getClient();
@@ -866,12 +1288,28 @@ export async function save() {
   await new Promise(r => setTimeout(r, 800));
 
   const dlg = await guardPostSaveDialogs();
+  const action = dlg.saved_with_dialog ? 'saved_with_dialog' : 'Ctrl+S_dispatched';
+
+  // F-B8: the click/hotkey result is not evidence — verify against pine-facade.
+  const sv = await verifyCommittedSave(pre, state?.linked_title ?? null);
+  if (!sv.server_verified) {
+    return {
+      success: false,
+      action,
+      save_target: state?.linked_title ?? null,
+      server_verified: false,
+      server_verification: sv,
+      error: saveVerifyFailureText('pine_save (Ctrl+S)', sv, state?.linked_title),
+    };
+  }
 
   return {
     success: true,
-    action: dlg.saved_with_dialog ? 'saved_with_dialog' : 'Ctrl+S_dispatched',
+    action,
     save_target: state?.linked_title ?? null,
-    audit_note: 'Audit pine_list_scripts and confirm ONLY the intended script\'s version/timestamp changed.',
+    server_verified: true,
+    server_verification: sv,
+    audit_note: `Server-verified: "${sv.matched_script?.id ?? 'unknown id'}" now holds the buffer content (version ${sv.matched_script?.version_pre ?? '?'} → ${sv.matched_script?.version_post ?? '?'}). Still audit pine_list_scripts if other scripts share this title.`,
   };
 }
 
@@ -926,10 +1364,11 @@ export async function getConsole() {
 }
 
 async function readCompileArtifacts(studiesBeforeExpr) {
-  const errors = await evaluate(`
+  const errorsRaw = await evaluate(`
     (function() {
       var m = ${FIND_MONACO};
       if (!m) return [];
+      if (m.error) return { bind_error: m.error };
       var model = m.editor.getModel();
       if (!model) return [];
       var markers = m.env.editor.getModelMarkers({ resource: model.uri });
@@ -940,7 +1379,12 @@ async function readCompileArtifacts(studiesBeforeExpr) {
   `);
 
   const studiesAfter = await evaluate(studiesBeforeExpr);
-  return { errors, studiesAfter };
+  // OWN-1: on binding ambiguity the markers could not be read — do NOT report []
+  // as "0 errors". Signal it so smartCompile surfaces has_errors:null + bind_error.
+  if (errorsRaw && !Array.isArray(errorsRaw) && errorsRaw.bind_error) {
+    return { errors: [], studiesAfter, bind_error: errorsRaw.bind_error };
+  }
+  return { errors: errorsRaw, studiesAfter };
 }
 
 const COUNT_STUDIES = `
@@ -959,6 +1403,22 @@ export async function smartCompile({ commit = false } = {}) {
 
   const state = await getEditorState().catch(() => null);
   const studiesBefore = await evaluate(COUNT_STUDIES);
+
+  // F-B8: when a save is authorized, capture the pre-save state BEFORE any
+  // click — a commit that cannot be server-verified afterwards is refused
+  // up front rather than reported on faith.
+  let pre = null;
+  if (commit) {
+    pre = await captureSavePreState();
+    if (!pre.ok) {
+      return {
+        success: false,
+        needs_native_open: false,
+        editor_linked_title: state?.linked_title ?? null,
+        error: `commit=true refused before clicking anything: cannot capture a trustworthy pre-save buffer fingerprint (${pre.reason}) — a committed save could not be server-verified. ${bindErrorMessage('pine_smart_compile', pre.reason)}`,
+      };
+    }
+  }
 
   const clicked = await evaluate(compileClickJS(commit ? 'commit' : 'save_free_only'));
 
@@ -1003,16 +1463,22 @@ export async function smartCompile({ commit = false } = {}) {
     await new Promise(r => setTimeout(r, 2500));
     const kbDlg = await guardPostSaveDialogs();
     const kb = await readCompileArtifacts(COUNT_STUDIES);
+    // F-B8: the server is the only ground truth for whether the save landed.
+    const kbSv = await verifyCommittedSave(pre, state?.linked_title ?? null);
     return {
-      success: true,
+      success: kbSv.server_verified,
       button_clicked: 'keyboard_shortcut',
       committed_save: null,
       save_target: state?.linked_title ?? null,
       saved_with_dialog: kbDlg.saved_with_dialog,
-      has_errors: kb.errors?.length > 0,
+      server_verified: kbSv.server_verified,
+      server_verification: kbSv,
+      has_errors: kb.bind_error ? null : (kb.errors?.length > 0),
       errors: kb.errors || [],
+      bind_error: kb.bind_error,
       study_added: (studiesBefore !== null && kb.studiesAfter !== null) ? kb.studiesAfter > studiesBefore : null,
-      note: 'Ctrl+Enter fallback dispatched — it may have committed a save to the linked script. Audit pine_list_scripts for an unexpected version bump.',
+      error: kbSv.server_verified ? undefined : saveVerifyFailureText('Ctrl+Enter (save-and-add fallback)', kbSv, state?.linked_title),
+      note: kbSv.server_verified ? 'Ctrl+Enter fallback dispatched; the server now holds the buffer content (see server_verification).' : undefined,
     };
   }
 
@@ -1021,16 +1487,32 @@ export async function smartCompile({ commit = false } = {}) {
   const dlg = clicked.committed_save ? await guardPostSaveDialogs() : { saved_with_dialog: false };
   const arts = await readCompileArtifacts(COUNT_STUDIES);
 
+  // F-B8: a committed_save click is only believed once pine-facade confirms
+  // it (live incident 2026-07-22: committed_save:true with an untouched
+  // server slot). Save-free clicks skip verification — nothing was saved.
+  let sv = null;
+  if (clicked.committed_save) {
+    sv = await verifyCommittedSave(pre, state?.linked_title ?? null);
+  }
+
   return {
-    success: true,
+    success: clicked.committed_save ? sv.server_verified : true,
     button_clicked: clicked.clicked,
     committed_save: clicked.committed_save,
     save_target: clicked.committed_save ? (state?.linked_title ?? null) : undefined,
     saved_with_dialog: clicked.committed_save ? dlg.saved_with_dialog : undefined,
-    audit_note: clicked.committed_save ? 'A save was committed — audit pine_list_scripts and confirm only the intended script\'s version changed.' : undefined,
-    has_errors: arts.errors?.length > 0,
+    server_verified: clicked.committed_save ? sv.server_verified : undefined,
+    server_verification: clicked.committed_save ? sv : undefined,
+    audit_note: clicked.committed_save && sv.server_verified
+      ? `Server-verified: "${sv.matched_script?.id ?? 'unknown id'}" now holds the buffer content (version ${sv.matched_script?.version_pre ?? '?'} → ${sv.matched_script?.version_post ?? '?'}).`
+      : undefined,
+    has_errors: arts.bind_error ? null : (arts.errors?.length > 0),
     errors: arts.errors || [],
+    bind_error: arts.bind_error,
     study_added: (studiesBefore !== null && arts.studiesAfter !== null) ? arts.studiesAfter > studiesBefore : null,
+    error: clicked.committed_save && !sv.server_verified
+      ? saveVerifyFailureText(`"${clicked.clicked}" click`, sv, state?.linked_title)
+      : undefined,
   };
 }
 
@@ -1113,7 +1595,7 @@ export async function newScript({ type }) {
 async function resolveSavedScript(name, exact) {
   const escapedName = JSON.stringify(name.toLowerCase());
   const result = await evaluateAsync(`
-    fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
+    fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(scripts) {
         if (!Array.isArray(scripts)) return {error: 'pine-facade returned unexpected data'};
@@ -1420,11 +1902,12 @@ export async function openScript({ name, exact = false, relink = true }) {
       // Verify the buffer actually holds the saved source (in-page compare —
       // only booleans cross CDP).
       const verify = await evaluateAsync(`
-        fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include' })
+        fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include', cache: 'no-store' })
           .then(function(r) { return r.json(); })
           .then(function(data) {
             var m = ${FIND_MONACO};
-            var buf = m ? m.editor.getValue() : null;
+            if (m && m.error) return { bind_error: m.error, saved_chars: (data.source || '').length };
+            var buf = (m && m.editor) ? m.editor.getValue() : null;
             var src = data.source || '';
             function lf(s) { return (s || '').replace(/\\r\\n/g, '\\n'); }
             return { buffer_matches_saved: buf !== null && lf(buf) === lf(src), buffer_chars: buf === null ? null : buf.length, saved_chars: src.length, lines: buf === null ? null : buf.split('\\n').length };
@@ -1441,9 +1924,14 @@ export async function openScript({ name, exact = false, relink = true }) {
         save_target_relinked: true,
         editor_linked_title: native.editor_linked_title,
         lines: verify?.lines ?? null,
-        buffer_matches_saved: verify?.buffer_matches_saved ?? null,
+        // M2: on Monaco binding ambiguity the readback cannot be trusted — report
+        // buffer_matches_saved as null (unknown), NOT a clean false, and surface why.
+        buffer_matches_saved: verify?.bind_error ? null : (verify?.buffer_matches_saved ?? null),
+        ...(verify?.bind_error ? { buffer_verify_bind_error: verify.bind_error } : {}),
         source: 'native_ui',
-        audit_note: 'Native Open flow relinked the save target; a save now writes THIS script. Still audit pine_list_scripts after any save.',
+        audit_note: verify?.bind_error
+          ? `Native Open flow relinked the save target; a save now writes THIS script. NOTE: the post-open buffer readback could not bind a single Monaco instance (${verify.bind_error}) — buffer_matches_saved is UNKNOWN, not confirmed. Verify the visible editor before relying on it.`
+          : 'Native Open flow relinked the save target; a save now writes THIS script. Still audit pine_list_scripts after any save.',
       };
     }
     // No silent fallback to a buffer load: callers asked for a RELINKED open.
@@ -1461,13 +1949,14 @@ export async function openScript({ name, exact = false, relink = true }) {
 
   // relink=false: legacy buffer-only load (save target unchanged).
   const loaded = await evaluateAsync(`
-    fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include' })
+    fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
         var source = data.source || '';
         if (!source) return {error: 'Script source is empty'};
         var m = ${FIND_MONACO};
         if (!m) return {error: 'Monaco editor not found to inject source'};
+        if (m.error) return {error: 'Monaco instance binding refused (' + m.error + ') — not writing to an arbitrary editor instance'};
         m.editor.setValue(source);
         return {success: true, lines: source.split('\\n').length};
       })
@@ -1522,7 +2011,7 @@ export async function neutralizeBuffer() {
 
   // Resolve the LINKED title against saved scripts — EXACT matches only.
   const resolved = await evaluateAsync(`
-    fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
+    fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(scripts) {
         if (!Array.isArray(scripts)) return {error: 'pine-facade returned unexpected data'};
@@ -1548,13 +2037,14 @@ export async function neutralizeBuffer() {
   }
 
   const res = await evaluateAsync(`
-    fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(matches[0].id)} + '/' + ${JSON.stringify(matches[0].version)}, { credentials: 'include' })
+    fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(matches[0].id)} + '/' + ${JSON.stringify(matches[0].version)}, { credentials: 'include', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
         var source = data.source || '';
         if (!source) return {error: 'Linked script source is empty — refusing to blank the buffer.'};
         var m = ${FIND_MONACO};
         if (!m) return {error: 'Monaco editor not found'};
+        if (m.error) return {error: 'Monaco instance binding refused (' + m.error + ') — not writing to an arbitrary editor instance'};
         var prev = m.editor.getValue();
         m.editor.setValue(source);
         return { success: true, previous_buffer_chars: prev.length, buffer_chars: source.length, lines: source.split('\\n').length };
@@ -1586,7 +2076,7 @@ export async function neutralizeBuffer() {
 
 export async function listScripts() {
   const scripts = await evaluateAsync(`
-    fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
+    fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
         if (!Array.isArray(data)) return {scripts: [], error: 'Unexpected response from pine-facade'};

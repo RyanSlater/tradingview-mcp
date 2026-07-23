@@ -252,7 +252,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
     // createStudy resolves built-ins only. Check the user's saved Pine
     // scripts before failing: exact name/title match, else unique substring.
     const saved = await evaluateAsync(`
-      fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
+      fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include', cache: 'no-store' })
         .then(function(r) { return r.json(); })
         .then(function(data) { return Array.isArray(data) ? data.map(function(s) { return { name: s.scriptName || '', title: s.scriptTitle || '' }; }) : []; })
         .catch(function() { return []; })

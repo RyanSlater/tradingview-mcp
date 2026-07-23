@@ -3,22 +3,22 @@ import { jsonResult } from './_format.js';
 import * as core from '../core/pine.js';
 
 export function registerPineTools(server) {
-  server.tool('pine_get_source', 'Get current Pine Script source code from the editor', {}, async () => {
+  server.tool('pine_get_source', 'Get current Pine Script source code from the editor. Reads the VISIBLE editor\'s own Monaco instance (docked, overlay dialog, or split panel) and refuses when the live instances hold different models and none can be bound to the visible container (split-panel phantom state, 2026-07-22).', {}, async () => {
     try { return jsonResult(await core.getSource()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_set_source', 'Set Pine Script source code in the editor buffer. NOTE: this does NOT change the editor\'s save target — a save afterwards writes the LINKED script (returned as editor_linked_title), not a new one.', {
+  server.tool('pine_set_source', 'Set Pine Script source code in the editor buffer. Writes ONLY the visible editor\'s own Monaco instance (bind_mode reported); refuses when the instances cannot be safely bound (split-panel phantom state, 2026-07-22 — a blind write lands in a detached off-DOM model while the visible editor keeps stale content). NOTE: this does NOT change the editor\'s save target — a save afterwards writes the LINKED script (returned as editor_linked_title), not a new one.', {
     source: z.string().describe('Pine Script source code to inject'),
   }, async ({ source }) => {
     try { return jsonResult(await core.setSource({ source })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_compile', 'Compile / add the current Pine Script to the chart. SAVE-FREE by default: clicks only "Add to chart"/"Update on chart" and refuses (success=false, needs_commit=true) when the only available action would commit a save. Pass commit=true to explicitly authorize saving to the editor-linked script.', {
+  server.tool('pine_compile', 'Compile / add the current Pine Script to the chart. SAVE-FREE by default: clicks only "Add to chart"/"Update on chart" and refuses (success=false, needs_commit=true) when the only available action would commit a save. Pass commit=true to explicitly authorize saving to the editor-linked script. Every committed save is VERIFIED SERVER-SIDE against pine-facade (server_verified + server_verification in the result); a save that does not verify returns success=false and must be treated as NOT saved.', {
     commit: z.boolean().optional().describe('Explicitly authorize committing a SAVE to the editor-linked script when no save-free button exists (default false — never saves silently)'),
   }, async ({ commit }) => {
-    try { return jsonResult(await core.compile({ commit })); }
+    try { const r = await core.compile({ commit }); return jsonResult(r, r?.success === false); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -32,8 +32,8 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S) to the editor-LINKED script (returned as save_target). Blocks and cancels TradingView\'s replace-confirmation dialog ("already exists") rather than overwriting an unseen script. Audit pine_list_scripts after saving.', {}, async () => {
-    try { return jsonResult(await core.save()); }
+  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S) to the editor-LINKED script (returned as save_target). Blocks and cancels TradingView\'s replace-confirmation dialog ("already exists") rather than overwriting an unseen script. The save is VERIFIED SERVER-SIDE against pine-facade (server_verified: the server must now hold the buffer content, version data reported); an unverified save returns success=false — treat it as NOT saved (phantom-save class, 2026-07-22).', {}, async () => {
+    try { const r = await core.save(); return jsonResult(r, r?.success === false); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -42,10 +42,10 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_smart_compile', 'Intelligent compile: detects button, compiles, checks errors, reports study changes. SAVE-FREE by default: refuses (success=false, needs_commit=true, editor_linked_title reported) when the only compile path would commit a save. Pass commit=true to explicitly authorize the save — the result then reports committed_save and save_target. Never saves silently.', {
+  server.tool('pine_smart_compile', 'Intelligent compile: detects button, compiles, checks errors, reports study changes. SAVE-FREE by default: refuses (success=false, needs_commit=true, editor_linked_title reported) when the only compile path would commit a save. Pass commit=true to explicitly authorize the save — the result then reports committed_save and save_target, and the save is VERIFIED SERVER-SIDE against pine-facade (server_verified); an unverified save returns success=false — treat it as NOT saved (a committed_save:true click with an untouched server slot was the live 2026-07-22 phantom-save incident). Never saves silently.', {
     commit: z.boolean().optional().describe('Explicitly authorize committing a SAVE to the editor-linked script when no save-free button exists (default false — never saves silently)'),
   }, async ({ commit }) => {
-    try { return jsonResult(await core.smartCompile({ commit })); }
+    try { const r = await core.smartCompile({ commit }); return jsonResult(r, r?.success === false); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -70,7 +70,7 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_list_scripts', 'List saved Pine Scripts', {}, async () => {
+  server.tool('pine_list_scripts', 'List saved Pine Scripts — fetched live from pine-facade with the HTTP cache bypassed (cache:no-store), so versions reflect the server truth immediately after a save.', {}, async () => {
     try { return jsonResult(await core.listScripts()); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });

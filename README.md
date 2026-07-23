@@ -275,10 +275,10 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 |------|------|
 | `pine_set_source` | 1. Inject code into editor (buffer only — save target unchanged) |
 | `pine_add_to_chart` | 2. Render buffer on chart **without saving** (refuses if a save would be required) |
-| `pine_smart_compile` | 3. Compile with auto-detection + error check — save-free by default; `commit=true` explicitly authorizes a save |
+| `pine_smart_compile` | 3. Compile with auto-detection + error check — save-free by default; `commit=true` explicitly authorizes a save, which is then server-verified against pine-facade (`server_verified`; unverified ⇒ `success:false`) |
 | `pine_get_errors` | 4. Read compilation errors if any |
 | `pine_get_console` | 5. Read log.info() output |
-| `pine_save` | 6. Save the editor-LINKED script (blocks the "already exists" replace dialog; audit `pine_list_scripts` after) |
+| `pine_save` | 6. Save the editor-LINKED script (blocks the "already exists" replace dialog; server-verified against pine-facade — unverified ⇒ `success:false`, treat as NOT saved) |
 | `pine_get_source` | Read current script (**warning: can be 200KB+ for complex scripts**) |
 | `pine_new` | **Disabled for safety** — returns the native "Make a copy" procedure instead (the old blank-buffer behavior silently overwrote unrelated scripts) |
 | `pine_open` / `pine_list_scripts` | Open (reports `editor_linked_title`; unique-substring or `exact=true`) or list saved scripts |

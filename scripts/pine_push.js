@@ -30,6 +30,17 @@ if (COMMIT && !EXPECT_TARGET) {
   process.exit(2);
 }
 
+// F-B8 phantom-save gate (2026-07-22): this script's FIND_MONACO below still
+// blindly binds getEditors()[0] and has NO pine-facade server-side save
+// verification. In the split-panel presentation that finder can bind a detached
+// off-DOM model, so a "save" no-ops server-side while the in-page fingerprint
+// round-trips self-consistently (two live scripts were destroyed by silent
+// saves). Until R1+R2 from src/core/pine.js are ported here, refuse to commit.
+if (COMMIT) {
+  console.error('Refusing --commit: pine_push.js is NOT phantom-save-safe (blind getEditors()[0] finder, no server-side verification — F-B8/F-B1, live incident 2026-07-22). Use the MCP tools instead: pine_smart_compile(commit=true) or pine_save, which bind the VISIBLE editor instance and verify the save against pine-facade. Save-free push (omit --commit) still works.');
+  process.exit(2);
+}
+
 const srcPath = new URL('../scripts/current.pine', import.meta.url).pathname.replace(/^\/([A-Z]:)/, '$1');
 const src = readFileSync(srcPath, 'utf-8');
 

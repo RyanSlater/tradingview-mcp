@@ -22,6 +22,11 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import CDP from 'chrome-remote-interface';
+// OWN-2 (2026-07-22): reuse the CANONICAL finder from core instead of a stale
+// local copy. The old inline copy blindly bound getEditors()[0] — the exact
+// pre-fix phantom-buffer defect (F-B8/F-B1) — so it gave false regression
+// protection and could read/restore the wrong Monaco instance in a split panel.
+import { FIND_MONACO } from '../src/core/pine.js';
 
 // ── LIVE-RUN GATE (quarantine, 2026-07-15) ───────────────────────────────
 // This suite drives a REAL TradingView session over CDP: it changes the
@@ -704,34 +709,8 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       return false;
     }
 
-    const FIND_MONACO = `
-      (function findMonacoEditor() {
-        var container = document.querySelector('.monaco-editor.pine-editor-monaco');
-        if (!container) return null;
-        var el = container;
-        var fiberKey;
-        for (var i = 0; i < 20; i++) {
-          if (!el) break;
-          fiberKey = Object.keys(el).find(function(k) { return k.startsWith('__reactFiber$'); });
-          if (fiberKey) break;
-          el = el.parentElement;
-        }
-        if (!fiberKey) return null;
-        var current = el[fiberKey];
-        for (var d = 0; d < 15; d++) {
-          if (!current) break;
-          if (current.memoizedProps && current.memoizedProps.value && current.memoizedProps.value.monacoEnv) {
-            var env = current.memoizedProps.value.monacoEnv;
-            if (env.editor && typeof env.editor.getEditors === 'function') {
-              var editors = env.editor.getEditors();
-              if (editors.length > 0) return { editor: editors[0], env: env };
-            }
-          }
-          current = current.return;
-        }
-        return null;
-      })()
-    `;
+    // FIND_MONACO is imported from ../src/core/pine.js (canonical, instance-safe).
+    // On binding ambiguity it returns { error }, so guard m && !m.error below.
 
     it('pine_get_source — read editor code', async () => {
       const ready = await ensureEditor();
@@ -739,7 +718,7 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       const source = await evaluate(`
         (function() {
           var m = ${FIND_MONACO};
-          if (!m) return null;
+          if (!m || m.error) return null;
           return m.editor.getValue();
         })()
       `);
@@ -759,9 +738,9 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       const ready = await ensureEditor();
       if (!ready) return;
       const original = await evaluate(`
-        (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
+        (function() { var m = ${FIND_MONACO}; return (m && !m.error) ? m.editor.getValue() : null; })()
       `);
-      if (original === null) return; // Monaco unreachable — do not write blind
+      if (original === null) return; // Monaco unreachable or binding ambiguous — do not write blind
       // Review fix (Fable, 2026-07-15): SKIP when the captured buffer is large.
       // The restore below injects `original` as ONE evaluate expression; a
       // ~100KB single evaluate times out and saturates the CDP target 20-30s
@@ -776,7 +755,7 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       const set = await evaluate(`
         (function() {
           var m = ${FIND_MONACO};
-          if (!m) return false;
+          if (!m || m.error) return false;
           m.editor.setValue(${JSON.stringify(testCode)});
           return true;
         })()
@@ -784,7 +763,7 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       try {
         if (set) {
           const readBack = await evaluate(`
-            (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
+            (function() { var m = ${FIND_MONACO}; return (m && !m.error) ? m.editor.getValue() : null; })()
           `);
           assert.ok(readBack && readBack.includes('E2E Test'), 'Source was set');
         }
@@ -793,12 +772,12 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
           await evaluate(`
             (function() {
               var m = ${FIND_MONACO};
-              if (m) m.editor.setValue(${JSON.stringify(original)});
+              if (m && !m.error) m.editor.setValue(${JSON.stringify(original)});
               return true;
             })()
           `);
           const restored = await evaluate(`
-            (function() { var m = ${FIND_MONACO}; return m ? m.editor.getValue() : null; })()
+            (function() { var m = ${FIND_MONACO}; return (m && !m.error) ? m.editor.getValue() : null; })()
           `);
           if (restored !== original) {
             console.error(`[e2e] ARMED-BUFFER WARNING: failed to restore the editor buffer after injection. The editor may hold dummy source linked to a live script — do NOT save. Restore manually.`);
@@ -835,7 +814,7 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       const markers = await evaluate(`
         (function() {
           var m = ${FIND_MONACO};
-          if (!m) return [];
+          if (!m || m.error) return [];
           var model = m.editor.getModel();
           if (!model) return [];
           return m.env.editor.getModelMarkers({ resource: model.uri }).length;
@@ -850,7 +829,7 @@ describe('TradingView MCP — Full E2E (70 tools)', { skip: LIVE_GATE }, () => {
       const errors = await evaluate(`
         (function() {
           var m = ${FIND_MONACO};
-          if (!m) return [];
+          if (!m || m.error) return [];
           var model = m.editor.getModel();
           if (!model) return [];
           return m.env.editor.getModelMarkers({ resource: model.uri }).map(function(mk) {
