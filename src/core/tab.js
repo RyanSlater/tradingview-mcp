@@ -28,16 +28,37 @@ export async function list() {
 }
 
 /**
- * Open a new chart tab via keyboard shortcut (Ctrl+T / Cmd+T).
+ * Open a new chart tab. Route 1: the Ctrl+T / Cmd+T accelerator. Route 2
+ * (fallback): in-page window.open with the CURRENT page's full chart-slug
+ * URL — bare chart URLs are popup-blocked on TV Desktop, full slugs open
+ * (2026-07-22 tab-restore-via-window-open finding).
+ *
+ * Creation is VERIFIED by CDP target-id diff. This function previously
+ * returned success unconditionally after a 2s sleep; on long-uptime TV the
+ * accelerator is silently swallowed and the tool false-succeeded (OQ-4 of
+ * the 2026-08-01 OBPB backtest run — blocked every fenced-harvest session).
+ * Known-dead routes, do not re-add: CDP `PUT /json/new` (HTTP 500 on TV
+ * Desktop), `Target.createTarget` ("Not supported"), window.open with a
+ * bare chart URL (blocked).
  */
 export async function newTab() {
-  const c = await getClient();
+  const before = await list();
+  const beforeIds = new Set(before.tabs.map(t => t.id));
 
-  // Electron/TradingView Desktop uses Ctrl+T for new tab on macOS too
-  // But some versions use Cmd+T
+  const findNew = async (timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 500));
+      const now = await list();
+      const fresh = now.tabs.filter(t => !beforeIds.has(t.id));
+      if (fresh.length) return { state: now, fresh };
+    }
+    return null;
+  };
+
+  const c = await getClient();
   const isMac = process.platform === 'darwin';
   const mod = isMac ? 4 : 2; // 4 = meta (Cmd), 2 = ctrl
-
   await c.Input.dispatchKeyEvent({
     type: 'keyDown',
     modifiers: mod,
@@ -47,11 +68,55 @@ export async function newTab() {
   });
   await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 't', code: 'KeyT' });
 
-  await new Promise(r => setTimeout(r, 2000));
+  const DEAD_ROUTES_NOTE = 'Known-dead routes (do not retry): CDP /json/new (HTTP 500), Target.createTarget (unsupported), window.open with a bare chart URL (blocked). Restarting TradingView via tv_launch has restored the accelerator route in the past.';
+  const fail = (routeErrors) => ({
+    success: false,
+    action: 'new_tab_failed',
+    route_errors: routeErrors,
+    tab_count: before.tab_count,
+    note: DEAD_ROUTES_NOTE,
+  });
 
-  // Verify a new tab appeared
-  const state = await list();
-  return { success: true, action: 'new_tab_opened', ...state };
+  let hit = await findNew(4000);
+  let route = 'accelerator_ctrl_t';
+  const accErr = 'no new CDP target within the ~4s poll window';
+
+  if (!hit) {
+    let href = null;
+    try {
+      href = await evaluate('window.location.href');
+    } catch (e) {
+      return fail({ accelerator_ctrl_t: accErr, window_open_full_slug: `href read threw: ${e.message}` });
+    }
+    const slug = (href || '').match(/\/chart\/([^/?]+)/)?.[1];
+    if (!slug) {
+      return fail({ accelerator_ctrl_t: accErr, window_open_full_slug: 'skipped — current page has no /chart/<slug>/ URL to reuse' });
+    }
+    try {
+      await evaluate(`window.open('https://www.tradingview.com/chart/${slug}/', '_blank')`);
+      hit = await findNew(6000);
+    } catch (e) {
+      return fail({ accelerator_ctrl_t: accErr, window_open_full_slug: `window.open threw: ${e.message}` });
+    }
+    route = 'window_open_full_slug';
+  }
+
+  if (!hit) {
+    return fail({
+      accelerator_ctrl_t: accErr,
+      window_open_full_slug: 'no new CDP target within the ~6s poll window',
+    });
+  }
+
+  return {
+    success: true,
+    action: 'new_tab_opened',
+    route,
+    new_tab: hit.fresh[0],
+    ...(hit.fresh.length > 1 ? { additional_new_tabs: hit.fresh.slice(1), note: 'More than one new target appeared (slow accelerator + fallback both landed); new_tab is the first by target-diff.' } : {}),
+    verified: true,
+    ...hit.state,
+  };
 }
 
 /**
