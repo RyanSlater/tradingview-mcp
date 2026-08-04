@@ -19,7 +19,7 @@
 // ============================================================================
 import CDP from 'chrome-remote-interface';
 import { readFileSync } from 'fs';
-import { FIND_MONACO } from '../src/core/pine.js';
+import { FIND_MONACO, EDITOR_CHROME_JS } from '../src/core/pine.js';
 
 const args = process.argv.slice(2);
 const COMMIT = args.includes('--commit');
@@ -71,7 +71,11 @@ if (bindProbe.state === 'refused') {
 }
 console.log(`Monaco bound: ${bindProbe.bind_mode}`);
 
-const READ_HEADER = `(function(){function fh(scope){if(!scope)return null;var cands=scope.querySelectorAll('h2[class*="label"],[class*="headerTitles"] h2,[data-name="pine-editor-title"]');for(var i=0;i<cands.length;i++){if(cands[i].offsetParent!==null&&cands[i].textContent.trim())return cands[i]}return null}var el=document.querySelector("h2.label-k49p41Es");if(el&&el.offsetParent===null)el=null;if(!el)el=fh(document.querySelector('[class*="pine-editor"]'));if(!el)el=fh(document);return el?el.textContent.trim():null})()`;
+// Uses the CANONICAL chrome-resolution prelude imported from src/core/pine.js
+// rather than a local copy. This file previously carried its own h2-based
+// chain, which TV Desktop 3.3.0 killed (zero <h2> in the document) — a private
+// copy is how the drift went unnoticed here after the core was fixed.
+const READ_HEADER = `(function(){${EDITOR_CHROME_JS}return tvmcpReadLinkedTitle().title})()`;
 
 // Guard 1: the editor-linked title must be readable, and must match the
 // expected target when a commit is requested.

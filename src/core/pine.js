@@ -152,49 +152,203 @@ function bindErrorMessage(tool, code) {
   return `${tool} refused: ${code} — the live Monaco editor instances could not be safely bound to the visible Pine editor (split-panel/detached phantom state, F-B8/F-B1 family, live incident 2026-07-22). Reading or writing an arbitrary instance risks fingerprint-clean writes to an off-DOM model while the real editor and the server slot stay stale. Recover: dock the Pine editor into a single visible presentation (or close and reopen the editor panel), then retry.`;
 }
 
+// ── Shared in-page prelude: Pine editor chrome resolution ──
+// TradingView Desktop 3.3.0 (live-verified 2026-08-03) moved the editor's
+// linked-script title OUT of the old <h2> header and into the bottom-panel TAB
+// BAR. On that build the document contains ZERO <h2> elements, so every
+// h2-based selector resolved null on a perfectly healthy editor — which made
+// the G1 save guard unsatisfiable and blocked every guarded save path.
+//
+// Every class in the new tab bar carries a per-release hash suffix
+// (tabbar-e9wUhp2L / tab-hvcu2Y0t / titleText-hvcu2Y0t as of 2026-08-03) and
+// WILL churn again. Resolution is therefore anchored on what TradingView does
+// NOT hash, most stable first:
+//   1. data-qa-id="scripteditor" — the Pine Editor tab button's QA id; unique
+//      document-wide and absent from the duplicated tab mirror (see below)
+//   2. un-hashed layout/widget classes (layout__area--bottom, scripteditor,
+//      tv-script-widget) to scope the search to the editor's own panel
+//   3. class STEMS via [class*="…"] for the structural tab-bar fallback
+//   4. the legacy <h2> selectors last — harmless, and TV could revert
+//
+// Two structural traps this must survive:
+//   • "fakeTabs" mirror — TV renders a second, identical tab strip for overflow
+//     measurement at the SAME coordinates, and it reports as visible. Without
+//     excluding it every tab-bar read looks ambiguous (2 identical candidates).
+//   • The tab bar is a SIBLING of the Monaco widget, not an ancestor or
+//     descendant. Scoping to '[class*="pine-editor"]' matches only the
+//     .monaco-editor node, whose subtree contains neither the title nor the
+//     "Unsaved version" badge — the old dirty-badge scope was broken the same
+//     way and silently reported unsaved_badge:false on a dirty buffer.
+export const EDITOR_CHROME_JS = `
+  function tvmcpNorm(s) { return (s || '').replace(/\\s+/g, ' ').trim(); }
+  function tvmcpVis(el) { return !!(el && el.offsetParent !== null); }
+  function tvmcpIsFake(el) { return !!(el && el.closest && el.closest('[class*="fakeTab"]')); }
+  // Does this tab carry a class TOKEN that MARKS it active?
+  // Deliberately token-anchored, NOT a substring test. A naive /active/i also
+  // matches "inactive-hvcu2Y0t" — so when TradingView marks the live tab with a
+  // different vocabulary (selected-/current-) and the dead one with "inactive-",
+  // a substring test selects the explicitly-INACTIVE tab and Tier 2 hands the
+  // save guards a WRONG non-null title on a perfectly healthy editor. That is
+  // the fail-OPEN this whole layer exists to prevent (review 2026-08-03, A3).
+  // Unrecognised markings match nothing → the tier yields no candidate → null.
+  function tvmcpIsActiveTab(el) {
+    var toks = String((el && el.className) || '').split(/\\s+/);
+    for (var i = 0; i < toks.length; i++) {
+      if (/^(is)?active(-|$)/i.test(toks[i])) return true;
+    }
+    return false;
+  }
+  // Host subtrees holding the editor CHROME (tab bar + badges): the docked
+  // bottom panel area, and/or the dialog when the editor floats as an overlay.
+  function tvmcpEditorHosts() {
+    var hosts = [], mon = document.querySelectorAll('.monaco-editor');
+    function add(h) { if (h && hosts.indexOf(h) === -1) hosts.push(h); }
+    for (var m = 0; m < mon.length; m++) {
+      if (!tvmcpVis(mon[m])) continue;
+      var isPine = /pine-editor-monaco/.test(String(mon[m].className || ''))
+        || !!mon[m].closest('[class*="scripteditor"], [class*="tv-script-widget"]');
+      var dlg = mon[m].closest('[role="dialog"], [class*="dialog"], [data-dialog-name]');
+      if (!isPine && !dlg) continue;
+      add(dlg);
+      add(mon[m].closest('[class*="layout__area--bottom"]'));
+    }
+    return hosts;
+  }
+  function tvmcpTabText(el) {
+    var t = el.querySelector('[class*="titleText"]');
+    // textContent is the FULL name even when CSS clips it: the tab styles the
+    // title with text-overflow:ellipsis + max-width, which never truncates the
+    // DOM text. Long script names therefore still compare exactly under G1.
+    return tvmcpNorm(t && t.textContent ? t.textContent : el.textContent);
+  }
+  // Tier 1 — the QA-id anchored Pine Editor tab button(s).
+  // DELIBERATELY NOT active-tab-aware (decision recorded 2026-08-03, A3 review).
+  // If TradingView ever renders two visible scripteditor anchors, every anchor
+  // is collected and the differing texts make the read AMBIGUOUS → null → the
+  // guards refuse and report both candidates. Narrowing this tier by an
+  // "active" class would trade a deterministic refusal for a GUESS resting on
+  // class-naming semantics for a DOM state that has never been observed live
+  // (anchor_count was 1 document-wide across 4 tabs on TV Desktop 3.3.0.7992).
+  // Do not add that heuristic here without live DOM evidence of the two-script-
+  // tab markup: the cost of refusing is one manual click, the cost of guessing
+  // wrong is a destroyed live indicator (4 prior incidents).
+  function tvmcpScriptTabButtons() {
+    var out = [], q = document.querySelectorAll('[data-qa-id="scripteditor"]');
+    for (var i = 0; i < q.length; i++) {
+      if (tvmcpVis(q[i]) && !tvmcpIsFake(q[i])) out.push(q[i]);
+    }
+    return out;
+  }
+  // Tier 2 — active tab(s) in a tab bar inside an editor host. Any tab whose
+  // button carries a DIFFERENT data-qa-id (e.g. the Strategy Tester, which
+  // shares the bottom panel) is excluded so its label can never be mistaken
+  // for the linked script.
+  function tvmcpActiveEditorTabs() {
+    var hosts = tvmcpEditorHosts(), out = [];
+    for (var h = 0; h < hosts.length; h++) {
+      var tabs = hosts[h].querySelectorAll('[class*="tabbar"] [class*="tab-"], [class*="tabBar"] [class*="tab-"]');
+      for (var k = 0; k < tabs.length; k++) {
+        var tab = tabs[k];
+        if (!tvmcpVis(tab) || tvmcpIsFake(tab)) continue;
+        if (!tvmcpIsActiveTab(tab)) continue;
+        var btn = tab.querySelector('button') || tab;
+        var qid = btn.getAttribute ? btn.getAttribute('data-qa-id') : null;
+        if (qid && qid !== 'scripteditor') continue;
+        if (out.indexOf(tab) === -1) out.push(tab);
+      }
+    }
+    return out;
+  }
+  // Fail-CLOSED decision: a tier that yields several DIFFERENT texts is
+  // ambiguous and resolves to null, so the save guards refuse rather than
+  // being handed the wrong script name. Identical texts (the fakeTabs mirror,
+  // or a belt-and-braces duplicate) collapse to one answer.
+  function tvmcpDecide(texts, source) {
+    var uniq = [];
+    for (var i = 0; i < texts.length; i++) {
+      if (texts[i] && uniq.indexOf(texts[i]) === -1) uniq.push(texts[i]);
+    }
+    if (uniq.length === 1) return { title: uniq[0], source: source, ambiguous: false };
+    if (uniq.length > 1) return { title: null, source: source, ambiguous: true, candidates: uniq };
+    return null;
+  }
+  function tvmcpReadLinkedTitle() {
+    var i, texts;
+    var btns = tvmcpScriptTabButtons();
+    texts = [];
+    for (i = 0; i < btns.length; i++) texts.push(tvmcpTabText(btns[i]));
+    var d = tvmcpDecide(texts, 'qa_id_scripteditor');
+    if (d) return d;
+    var tabs = tvmcpActiveEditorTabs();
+    texts = [];
+    for (i = 0; i < tabs.length; i++) texts.push(tvmcpTabText(tabs[i]));
+    d = tvmcpDecide(texts, 'tabbar_active');
+    if (d) return d;
+    // Legacy <h2> header (pre-3.3.0 builds, and if TradingView reverts).
+    var hosts = tvmcpEditorHosts(); hosts.push(document);
+    var legacySel = 'h2.label-k49p41Es, h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]';
+    texts = [];
+    for (var h = 0; h < hosts.length; h++) {
+      var cands = hosts[h].querySelectorAll(legacySel);
+      for (i = 0; i < cands.length; i++) {
+        if (tvmcpVis(cands[i])) { var t = tvmcpNorm(cands[i].textContent); if (t) texts.push(t); }
+      }
+    }
+    d = tvmcpDecide(texts, 'legacy_h2');
+    if (d) return d;
+    return { title: null, source: 'none', ambiguous: false };
+  }
+`;
+
 // ── Editor-state helper: linked-script title + dirty badge ──
-// The header title (h2.label-k49p41Es as of 2026-07; fallbacks for class-hash
-// drift) is the ONLY reliable indicator of which script a save would write.
+// The linked-script title is the ONLY reliable indicator of which script a save
+// would write (G1). Resolution + the traps it survives are documented above.
 const READ_EDITOR_HEADER = `
   (function() {
-    function findHeaderIn(scope) {
-      if (!scope) return null;
-      var cands = scope.querySelectorAll('h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]');
-      for (var i = 0; i < cands.length; i++) {
-        if (cands[i].offsetParent !== null && cands[i].textContent.trim()) return cands[i];
-      }
-      return null;
-    }
-    // Overlay-aware host resolution (A1 "linked-target readable in all editor
-    // states"): the title lives in the docked pine-editor chrome OR in the
-    // dialog hosting Monaco when the editor floats as an overlay.
-    var dialogHost = null;
-    var monacos = document.querySelectorAll('.monaco-editor');
-    for (var m = 0; m < monacos.length; m++) {
-      if (monacos[m].offsetParent === null) continue;
-      var host = monacos[m].closest('[role="dialog"], [class*="dialog"], [data-dialog-name]');
-      if (host) { dialogHost = host; break; }
-    }
-    var el = document.querySelector('h2.label-k49p41Es');
-    if (el && el.offsetParent === null) el = null;
-    if (!el) el = findHeaderIn(document.querySelector('[class*="pine-editor"]'));
-    if (!el && dialogHost) el = findHeaderIn(dialogHost);
-    if (!el) el = findHeaderIn(document);
-    var title = el ? el.textContent.trim() : null;
+    ${EDITOR_CHROME_JS}
+    var resolved = tvmcpReadLinkedTitle();
+    // The "Unsaved version" badge lives in the editor widget's right panel —
+    // a SIBLING of Monaco — so it is searched across the editor hosts, never
+    // inside the .monaco-editor node (which is what the old scope resolved to,
+    // making this flag permanently false).
+    // document.body is appended UNCONDITIONALLY, not only when no host resolved.
+    // That is deliberate, not an oversight: this is an OR-search, so a wider
+    // scope can only flip dirty false→true, and every consumer treats true as
+    // "be more careful" (refuse the save / do not claim the badge cleared).
+    // A false NEGATIVE is the dangerous direction — it is what made this flag
+    // permanently false before — and host-only scoping would reintroduce it in
+    // any presentation whose badge sits outside the resolved host (the overlay
+    // case is unverified). Cost of the backstop is a wider DOM walk when the
+    // buffer is clean; benefit is that the unsafe direction stays unreachable.
+    var scopes = tvmcpEditorHosts();
+    scopes.push(document.body);
     var dirty = false;
-    var scope2 = document.querySelector('[class*="pine-editor"]') || dialogHost || document.body;
-    var badges = scope2.querySelectorAll('button, span, div');
-    for (var j = 0; j < badges.length; j++) {
-      var t = (badges[j].textContent || '').trim();
-      if (/^unsaved version$/i.test(t) && badges[j].offsetParent !== null) { dirty = true; break; }
+    for (var s = 0; s < scopes.length && !dirty; s++) {
+      var els = scopes[s].querySelectorAll('button, span, div');
+      for (var e = 0; e < els.length; e++) {
+        if (/^unsaved version$/i.test(tvmcpNorm(els[e].textContent)) && tvmcpVis(els[e])) { dirty = true; break; }
+      }
     }
-    return { linked_title: title, unsaved_badge: dirty };
+    return {
+      linked_title: resolved.title,
+      unsaved_badge: dirty,
+      title_source: resolved.source,
+      title_ambiguous: !!resolved.ambiguous,
+      title_candidates: resolved.candidates || undefined,
+    };
   })()
 `;
 
 export async function getEditorState() {
   const state = await evaluate(READ_EDITOR_HEADER);
-  return state || { linked_title: null, unsaved_badge: false };
+  // unsaved_badge is null — NOT false — when the state could not be read.
+  // "Unreadable" must never be reported as "clean": a consumer that treats a
+  // falsy badge as proof the buffer is clean would claim success it never
+  // observed (the permanently-false-badge failure this fix removed). Every
+  // existing consumer coerces with !!state?.unsaved_badge, so null behaves
+  // exactly as false there; only the strict === false check in neutralizeBuffer
+  // can distinguish "observed clean" from "never observed".
+  return state || { linked_title: null, unsaved_badge: null, title_source: 'unavailable', title_ambiguous: false };
 }
 
 /**
@@ -1655,6 +1809,60 @@ async function resolveSavedScript(name, exact) {
 // "Make a copy…", "Open script…" (Ctrl+O) and a RECENTLY USED script list.
 const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 
+// Step 1 of the native Open flow, extracted so it is unit-testable (it was
+// previously an inline literal with no coverage at all — review 2026-08-03).
+// On TV Desktop 3.3.0 the old <h2> header (which WAS the dropdown button) is
+// gone; the tab bar splits it into two controls — the tab button itself
+// (data-qa-id="scripteditor", aria-label "Close Pine Editor") and a SEPARATE
+// caret (data-qa-id="tab-menu-trigger", aria-haspopup="menu") that opens the
+// script menu. Clicking the title's closest button — what the old code did —
+// now resolves to the CLOSE control, so the trigger is resolved explicitly and
+// the close control is refused outright.
+export const OPEN_SCRIPT_MENU_JS = `
+    (function() {
+      ${EDITOR_CHROME_JS}
+      function isCloseControl(el) {
+        if (!el || !el.getAttribute) return false;
+        if (el.getAttribute('data-qa-id') === 'scripteditor') return true;
+        return /close pine editor/i.test(el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || '');
+      }
+      function triggerIn(scope) {
+        if (!scope) return null;
+        var t = scope.querySelectorAll('[data-qa-id="tab-menu-trigger"], [aria-haspopup="menu"], [class*="menuButton"] button, button[class*="menuButton"]');
+        for (var i = 0; i < t.length; i++) {
+          if (tvmcpVis(t[i]) && !tvmcpIsFake(t[i]) && !isCloseControl(t[i])) return t[i];
+        }
+        return null;
+      }
+      // Prefer the caret inside the QA-anchored Pine Editor tab, then the
+      // active editor tab, then the legacy <h2> header's own dropdown button.
+      var trigger = null;
+      var btns = tvmcpScriptTabButtons();
+      for (var b = 0; b < btns.length && !trigger; b++) {
+        trigger = triggerIn(btns[b].closest('[class*="tab-"]') || btns[b].parentElement);
+      }
+      if (!trigger) {
+        var tabs = tvmcpActiveEditorTabs();
+        for (var k = 0; k < tabs.length && !trigger; k++) trigger = triggerIn(tabs[k]);
+      }
+      if (!trigger) {
+        var hosts = tvmcpEditorHosts(); hosts.push(document);
+        var legacySel = 'h2.label-k49p41Es, h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]';
+        for (var h = 0; h < hosts.length && !trigger; h++) {
+          var cands = hosts[h].querySelectorAll(legacySel);
+          for (var i2 = 0; i2 < cands.length; i2++) {
+            if (!tvmcpVis(cands[i2]) || !tvmcpNorm(cands[i2].textContent)) continue;
+            var lb = cands[i2].closest('button, [role="button"]') || cands[i2];
+            if (!isCloseControl(lb)) { trigger = lb; break; }
+          }
+        }
+      }
+      if (!trigger) return { clicked: false, reason: 'editor script-menu trigger not found (no tab-menu-trigger caret, no active editor tab, no legacy header button)' };
+      trigger.click();
+      return { clicked: true, via: trigger.getAttribute('data-qa-id') || trigger.tagName };
+    })()
+  `;
+
 async function tryOpenScriptNative({ name, title }) {
   // Step 0: close any stale Open-script dialog from a previous attempt.
   const stale = await evaluate(`(function() { var d = document.querySelector('[data-name="open-user-script-dialog"]'); return !!(d && d.offsetParent !== null); })()`).catch(() => false);
@@ -1663,24 +1871,8 @@ async function tryOpenScriptNative({ name, title }) {
     await new Promise(r => setTimeout(r, 400));
   }
 
-  // Step 1: open the editor's script menu via the header title button.
-  const menuOpened = await evaluate(`
-    (function() {
-      var el = document.querySelector('h2.label-k49p41Es');
-      if (el && el.offsetParent === null) el = null;
-      if (!el) {
-        var scope = document.querySelector('[class*="pine-editor"]') || document;
-        var cands = scope.querySelectorAll('h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]');
-        for (var i = 0; i < cands.length; i++) {
-          if (cands[i].offsetParent !== null && cands[i].textContent.trim()) { el = cands[i]; break; }
-        }
-      }
-      if (!el) return { clicked: false, reason: 'editor header title element not found' };
-      var btn = el.closest('button, [role="button"]') || el;
-      btn.click();
-      return { clicked: true };
-    })()
-  `);
+  // Step 1: open the editor's script menu (see OPEN_SCRIPT_MENU_JS above).
+  const menuOpened = await evaluate(OPEN_SCRIPT_MENU_JS);
   if (!menuOpened?.clicked) return { relinked: false, step_failed: 'open_menu', reason: menuOpened?.reason };
   await new Promise(r => setTimeout(r, 500));
 
@@ -1706,7 +1898,22 @@ async function tryOpenScriptNative({ name, title }) {
         }
       }
       if (openItem) { openItem.click(); return { action: 'open_dialog' }; }
-      return { action: 'none', reason: 'script menu rendered no matching recent row and no "Open script…" item' };
+      // Report WHAT the menu actually held. On TV Desktop 3.3.0 the tab menu
+      // offers only Save script / Rename… / Version history… / Move script to
+      // right / Add to chart / Close tab — no "Open script…" entry and no
+      // recently-used list (live-verified 2026-08-03). That is a TradingView
+      // UX change, not selector drift, and the item texts make it obvious.
+      var seenTexts = [];
+      for (var c2 = 0; c2 < containers.length; c2++) {
+        if (containers[c2].offsetParent === null) continue;
+        var it2 = containers[c2].querySelectorAll('[role="menuitem"], [class*="item"], [class*="row"]');
+        for (var j2 = 0; j2 < it2.length; j2++) {
+          if (it2[j2].offsetParent === null) continue;
+          var tx2 = norm(it2[j2].textContent);
+          if (tx2 && tx2.length < 60 && seenTexts.indexOf(tx2) === -1) seenTexts.push(tx2);
+        }
+      }
+      return { action: 'none', reason: 'script menu rendered no matching recent row and no "Open script…" item; items present: ' + (seenTexts.length ? JSON.stringify(seenTexts.slice(0, 12)) : '(none)') };
     })()
   `);
 
@@ -2012,8 +2219,18 @@ export async function neutralizeBuffer() {
 
   const state = await getEditorState();
   if (!state?.linked_title) {
+    // Surface WHY the title is null. An ambiguous read (two conflicting tab
+    // titles) and a closed editor both yield linked_title=null, but they need
+    // opposite fixes — without title_source/title_ambiguous/title_candidates
+    // the operator cannot tell them apart and retries the wrong recovery.
+    const why = state?.title_ambiguous
+      ? `the editor chrome offered CONFLICTING titles via ${state.title_source} `
+        + `(${JSON.stringify(state.title_candidates || [])}), so the linked script is genuinely ambiguous — `
+        + 'close the extra editor tab(s) so exactly one script tab is visible, then retry'
+      : `no editor-linked title could be resolved (title_source=${state?.title_source ?? 'unavailable'}) — `
+        + 'the Pine Editor is most likely closed, collapsed, or not yet mounted';
     throw new Error(
-      'Cannot neutralize: the editor-linked script title is not readable (editor_linked_title=null). '
+      `Cannot neutralize: the editor-linked script title is not readable (editor_linked_title=null) — ${why}. `
       + 'Without it, re-pasting anything risks arming the wrong slot. Recover with pine_open(name, relink=true) '
       + '(the native Open flow relinks AND loads the saved source in one step).'
     );
@@ -2067,7 +2284,11 @@ export async function neutralizeBuffer() {
   for (let i = 0; i < 10; i++) {
     await new Promise(r => setTimeout(r, 300));
     const s2 = await getEditorState().catch(() => null);
-    if (s2 && !s2.unsaved_badge) { badgeCleared = true; break; }
+    // STRICT === false: only an OBSERVED clean badge proves the flag cleared.
+    // `!s2.unsaved_badge` also accepted null/undefined — i.e. a state read that
+    // never happened — and would report unsaved_badge_cleared:true without
+    // evidence, the same false-success shape as the old always-false badge.
+    if (s2 && s2.unsaved_badge === false) { badgeCleared = true; break; }
   }
 
   return {
