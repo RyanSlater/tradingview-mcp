@@ -2,38 +2,52 @@ import { z } from 'zod';
 import { jsonResult } from './_format.js';
 import * as core from '../core/pine.js';
 
+// TV Desktop 3.3.0 can present TWO Pine editors at once — the DOCKED bottom
+// panel and an OVERLAY dialog (chart legend {} → "Source code", TradingView's
+// primary open-a-script action) — each linked to a DIFFERENT script. When both
+// are open, every guarded tool REFUSES unless the call says which editor it
+// means. These two optional inputs are how it says so.
+const HOST_INPUTS = {
+  editor_host: z.enum(['docked', 'overlay']).optional()
+    .describe('Which Pine editor presentation to act on when TWO are open (docked bottom panel vs overlay dialog). Omit when only one editor is open.'),
+  target: z.string().optional()
+    .describe('The linked-script title this call is aimed at. With two editors open the call proceeds only if EXACTLY ONE of them links this title; otherwise it refuses and reports both candidates.'),
+};
+
 export function registerPineTools(server) {
-  server.tool('pine_get_source', 'Get current Pine Script source code from the editor. Reads the VISIBLE editor\'s own Monaco instance (docked, overlay dialog, or split panel) and refuses when the live instances hold different models and none can be bound to the visible container (split-panel phantom state, 2026-07-22).', {}, async () => {
-    try { return jsonResult(await core.getSource()); }
+  server.tool('pine_get_source', 'Get current Pine Script source code from the editor. Reads the VISIBLE editor\'s own Monaco instance (docked, overlay dialog, or split panel) and refuses when the live instances hold different models and none can be bound to the visible container (split-panel phantom state, 2026-07-22).', { ...HOST_INPUTS }, async (a) => {
+    try { return jsonResult(await core.getSource(a)); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('pine_set_source', 'Set Pine Script source code in the editor buffer. Writes ONLY the visible editor\'s own Monaco instance (bind_mode reported); refuses when the instances cannot be safely bound (split-panel phantom state, 2026-07-22 — a blind write lands in a detached off-DOM model while the visible editor keeps stale content). NOTE: this does NOT change the editor\'s save target — a save afterwards writes the LINKED script (returned as editor_linked_title), not a new one.', {
     source: z.string().describe('Pine Script source code to inject'),
-  }, async ({ source }) => {
-    try { return jsonResult(await core.setSource({ source })); }
+    ...HOST_INPUTS,
+  }, async ({ source, ...a }) => {
+    try { return jsonResult(await core.setSource({ source, ...a })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
   server.tool('pine_compile', 'Compile / add the current Pine Script to the chart. SAVE-FREE by default: clicks only "Add to chart"/"Update on chart" and refuses (success=false, needs_commit=true) when the only available action would commit a save. Pass commit=true to explicitly authorize saving to the editor-linked script. Every committed save is VERIFIED SERVER-SIDE against pine-facade (server_verified + server_verification in the result); a save that does not verify returns success=false and must be treated as NOT saved.', {
     commit: z.boolean().optional().describe('Explicitly authorize committing a SAVE to the editor-linked script when no save-free button exists (default false — never saves silently)'),
-  }, async ({ commit }) => {
-    try { const r = await core.compile({ commit }); return jsonResult(r, r?.success === false); }
+    ...HOST_INPUTS,
+  }, async ({ commit, ...a }) => {
+    try { const r = await core.compile({ commit, ...a }); return jsonResult(r, r?.success === false); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_add_to_chart', 'Add/update the current editor buffer on the chart WITHOUT saving — strictly save-free (clicks only "Add to chart"/"Update on chart"; never saves). Those save-free buttons are present in most editor states (including some dirty buffers); when only save-class buttons exist this tool refuses — returning the reason and the editor-linked title — rather than committing a save.', {}, async () => {
-    try { return jsonResult(await core.addToChart()); }
+  server.tool('pine_add_to_chart', 'Add/update the current editor buffer on the chart WITHOUT saving — strictly save-free (clicks only "Add to chart"/"Update on chart"; never saves). Those save-free buttons are present in most editor states (including some dirty buffers); when only save-class buttons exist this tool refuses — returning the reason and the editor-linked title — rather than committing a save.', { ...HOST_INPUTS }, async (a) => {
+    try { return jsonResult(await core.addToChart(a)); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_get_errors', 'Get Pine Script compilation errors from Monaco markers', {}, async () => {
-    try { return jsonResult(await core.getErrors()); }
+  server.tool('pine_get_errors', 'Get Pine Script compilation errors from Monaco markers', { ...HOST_INPUTS }, async (a) => {
+    try { return jsonResult(await core.getErrors(a)); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S) to the editor-LINKED script (returned as save_target). Blocks and cancels TradingView\'s replace-confirmation dialog ("already exists") rather than overwriting an unseen script. The save is VERIFIED SERVER-SIDE against pine-facade (server_verified: the server must now hold the buffer content, version data reported); an unverified save returns success=false — treat it as NOT saved (phantom-save class, 2026-07-22).', {}, async () => {
-    try { const r = await core.save(); return jsonResult(r, r?.success === false); }
+  server.tool('pine_save', 'Save the current Pine Script (Ctrl+S) to the editor-LINKED script (returned as save_target). Blocks and cancels TradingView\'s replace-confirmation dialog ("already exists") rather than overwriting an unseen script. The save is VERIFIED SERVER-SIDE against pine-facade (server_verified: the server must now hold the buffer content, version data reported); an unverified save returns success=false — treat it as NOT saved (phantom-save class, 2026-07-22).', { ...HOST_INPUTS }, async (a) => {
+    try { const r = await core.save(a); return jsonResult(r, r?.success === false); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -44,8 +58,9 @@ export function registerPineTools(server) {
 
   server.tool('pine_smart_compile', 'Intelligent compile: detects button, compiles, checks errors, reports study changes. SAVE-FREE by default: refuses (success=false, needs_commit=true, editor_linked_title reported) when the only compile path would commit a save. Pass commit=true to explicitly authorize the save — the result then reports committed_save and save_target, and the save is VERIFIED SERVER-SIDE against pine-facade (server_verified); an unverified save returns success=false — treat it as NOT saved (a committed_save:true click with an untouched server slot was the live 2026-07-22 phantom-save incident). Never saves silently.', {
     commit: z.boolean().optional().describe('Explicitly authorize committing a SAVE to the editor-linked script when no save-free button exists (default false — never saves silently)'),
-  }, async ({ commit }) => {
-    try { const r = await core.smartCompile({ commit }); return jsonResult(r, r?.success === false); }
+    ...HOST_INPUTS,
+  }, async ({ commit, ...a }) => {
+    try { const r = await core.smartCompile({ commit, ...a }); return jsonResult(r, r?.success === false); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
@@ -60,13 +75,14 @@ export function registerPineTools(server) {
     name: z.string().describe('Name of the saved script to open (case-insensitive)'),
     exact: z.boolean().optional().describe('Require an exact name/title match; never fall back to substring matching (default false)'),
     relink: z.boolean().optional().describe('Drive the native Open flow so the save target RELINKS to this script (default true). false = buffer-only load, save target unchanged.'),
-  }, async ({ name, exact, relink }) => {
-    try { return jsonResult(await core.openScript({ name, exact, relink })); }
+    ...HOST_INPUTS,
+  }, async ({ name, exact, relink, ...a }) => {
+    try { return jsonResult(await core.openScript({ name, exact, relink, ...a })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_neutralize_buffer', 'Disarm a dirty editor buffer WITHOUT saving: re-pastes the LINKED script\'s own saved source so content-equality clears the "Unsaved version" flag (proven 2026-07-11). Run this after ANY tv_launch relaunch (TradingView session-restore resurrects dirty buffers) and before save-capable operations when the buffer state is untrusted. Buffer-only changes are discarded by design. Refuses when the linked title is unreadable or ambiguous (use pine_open with relink=true instead).', {}, async () => {
-    try { return jsonResult(await core.neutralizeBuffer()); }
+  server.tool('pine_neutralize_buffer', 'Disarm a dirty editor buffer WITHOUT saving: re-pastes the LINKED script\'s own saved source so content-equality clears the "Unsaved version" flag (proven 2026-07-11). Run this after ANY tv_launch relaunch (TradingView session-restore resurrects dirty buffers) and before save-capable operations when the buffer state is untrusted. Buffer-only changes are discarded by design. Refuses when the linked title is unreadable or ambiguous (use pine_open with relink=true instead).', { ...HOST_INPUTS }, async (a) => {
+    try { return jsonResult(await core.neutralizeBuffer(a)); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 

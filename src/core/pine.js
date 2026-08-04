@@ -79,22 +79,464 @@ export const PICK_EDITOR_JS = `function __tvmcpPickEditor(facts) {
   return { error: 'no_attached_editor' };
 }`;
 
-export const FIND_MONACO = `
-  (function findMonacoEditor() {
-    var container = null;
-    var tagged = document.querySelectorAll('.monaco-editor.pine-editor-monaco');
-    for (var t = 0; t < tagged.length; t++) {
-      if (tagged[t].offsetParent !== null) { container = tagged[t]; break; }
+// ── Editor HOST resolution (overlay-blindness fix, 2026-08-04) ──
+// TV Desktop 3.3.0 can present TWO Pine editors AT THE SAME TIME, each linked
+// to a DIFFERENT script and each with its own Monaco instance:
+//   • DOCKED  — Monaco in 'editorBaseLayoutContainer-bottom-<hash>', itself
+//     inside '[class*="layout__area--bottom"]'. Its linked-script title is the
+//     editor TAB BUTTON '[data-qa-id="scripteditor"]', which lives in the
+//     bottom layout area but OUTSIDE the editorBaseLayoutContainer — so the
+//     chrome scope must be the layout area, not the editor container.
+//   • OVERLAY — Monaco in 'editorBaseLayoutContainer-dialog-<hash>' (inside
+//     '.tv-script-widget'), opened by the chart legend's {} "Source code"
+//     action, which is TradingView's PRIMARY open-a-script UX. Its title is
+//     '[data-qa-id="pine-script-title-button"]' and its save state is
+//     '[data-qa-id="pine-script-save-button"]'. The overlay carries NO
+//     '[data-qa-id="scripteditor"]' anchor at all.
+// Before this layer, title resolution was document-wide and Tier-1 always
+// answered from the DOCKED tab, while the Monaco finder took the first VISIBLE
+// container — so with a script open clean in the overlay the guards read the
+// docked script's name and every guarded operation refused (live-diagnosed
+// 2026-08-04). Worse, the two resolutions could disagree: the legacy <h2> tier
+// searched `document`, and on this build the only <h2> is the OVERLAY's title —
+// so a docked-bound Monaco could be paired with the overlay's title.
+//
+// THE INVARIANT THIS ENFORCES: the linked TITLE and the bound MONACO are
+// resolved as a COHERENT PAIR from the SAME host. A title from one host paired
+// with a Monaco from the other means the guard verifies one script and writes
+// another — the catastrophic mix. Every read is host-scoped; every cross-
+// evaluation hand-off carries a title PAIRING PROOF (see FIND_MONACO_FOR).
+//
+// Anchors are matched on hash-resilient stems. TradingView hashes every class
+// suffix per release (mImut1T6 / YoyW4Og1 / lN2I26jn as of 2026-08-04) but does
+// NOT hash data-qa-id values or the structural layout classes, so those carry
+// the resolution and class STEMS are only ever used via [class*="…"].
+//
+// NOTE: both host containers carry id="pine-editor-dialog" — a DUPLICATE id in
+// one document. Never resolve a host by that id; it is not a discriminator.
+export const EDITOR_CHROME_JS = `
+  function tvmcpNorm(s) { return (s || '').replace(/\\s+/g, ' ').trim(); }
+  function tvmcpVis(el) { return !!(el && el.offsetParent !== null); }
+  function tvmcpIsFake(el) { return !!(el && el.closest && el.closest('[class*="fakeTab"]')); }
+  // Nested-span doubling: TV renders some button labels twice ("SavedSaved").
+  function tvmcpDedupe(s) {
+    if (s.length > 0 && s.length % 2 === 0) {
+      var h = s.substring(0, s.length / 2);
+      if (h + h === s) return h;
     }
-    if (!container) {
-      var all = document.querySelectorAll('.monaco-editor');
-      for (var a = 0; a < all.length; a++) {
-        if (all[a].offsetParent === null) continue;
-        if (all[a].closest('[role="dialog"], [class*="dialog"], [data-dialog-name]')) { container = all[a]; break; }
+    return s;
+  }
+  // Does this tab carry a class TOKEN that MARKS it active?
+  // Deliberately token-anchored, NOT a substring test. A naive /active/i also
+  // matches "inactive-hvcu2Y0t" — so when TradingView marks the live tab with a
+  // different vocabulary (selected-/current-) and the dead one with "inactive-",
+  // a substring test selects the explicitly-INACTIVE tab and the tier hands the
+  // save guards a WRONG non-null title on a perfectly healthy editor. That is
+  // the fail-OPEN this whole layer exists to prevent (review 2026-08-03, A3).
+  // Unrecognised markings match nothing → the tier yields no candidate → null.
+  function tvmcpIsActiveTab(el) {
+    var toks = String((el && el.className) || '').split(/\\s+/);
+    for (var i = 0; i < toks.length; i++) {
+      if (/^(is)?active(-|$)/i.test(toks[i])) return true;
+    }
+    return false;
+  }
+
+  // Classify the host that owns a given Monaco node. Returns null for a Monaco
+  // that belongs to NO presentation — which is exactly the detached 0x0 phantom
+  // (F-B8/F-B1 family) parented straight to <body>: it is excluded here, before
+  // it can ever be considered, and per host thereafter.
+  function tvmcpHostFromMonaco(mon) {
+    var bottom = mon.closest('[class*="layout__area--bottom"]');
+    var dlg = mon.closest('[role="dialog"], [class*="dialog"], [data-dialog-name]');
+    var kind = null, chrome = null;
+    // Docked is tested FIRST: the docked container carries id="pine-editor-dialog"
+    // and a future class churn could make it match the dialog selector too.
+    // A node inside the bottom layout area IS the docked presentation.
+    if (bottom) { kind = 'docked'; chrome = bottom; }
+    else if (dlg) { kind = 'overlay'; chrome = dlg; }
+    else return null;
+    var container = mon.closest('[class*="editorBaseLayoutContainer"]') || chrome;
+    // If a node somehow satisfies BOTH presentations, the classification is not
+    // trustworthy — flag it and let selection refuse rather than guess.
+    return { kind: kind, chrome: chrome, container: container, monaco: mon,
+             conflict: !!(bottom && dlg), monaco_count: 1 };
+  }
+
+  // Every VISIBLE, non-phantom Pine editor presentation currently in the DOM.
+  function tvmcpHosts() {
+    var out = [], mon = document.querySelectorAll('.monaco-editor');
+    for (var i = 0; i < mon.length; i++) {
+      var m = mon[i];
+      // Phantom exclusion, per host: detached / invisible / zero-area never counts.
+      if (!document.contains(m) || !tvmcpVis(m)) continue;
+      if (!(m.offsetWidth > 0 && m.offsetHeight > 0)) continue;
+      var h = tvmcpHostFromMonaco(m);
+      if (!h) continue;
+      var isPine = /pine-editor-monaco/.test(String(m.className || ''))
+        || !!m.closest('[class*="scripteditor"], [class*="tv-script-widget"]');
+      // Non-Pine Monacos (if TV ever embeds one) only count in a dialog host,
+      // preserving the pre-existing overlay leniency.
+      if (!isPine && h.kind !== 'overlay') continue;
+      var dup = false;
+      for (var j = 0; j < out.length; j++) {
+        if (out[j].container === h.container) { out[j].monaco_count++; dup = true; break; }
+      }
+      if (!dup) out.push(h);
+    }
+    return out;
+  }
+
+  // The NEAREST enclosing host owns an element. With the two live hosts being
+  // disjoint this is just "the containing host"; if TradingView ever NESTS one
+  // presentation inside another, the innermost wins and the outer host cannot
+  // claim the inner host's title/badge as its own.
+  function tvmcpNearestHost(el, hosts) {
+    var best = null;
+    for (var i = 0; i < hosts.length; i++) {
+      if (!hosts[i].chrome.contains(el)) continue;
+      if (!best || best.chrome.contains(hosts[i].chrome)) best = hosts[i];
+    }
+    return best;
+  }
+  function tvmcpOwned(el, host, hosts) {
+    if (!tvmcpVis(el) || tvmcpIsFake(el)) return false;
+    // With at most one host the scoped querySelectorAll already proved
+    // containment; nearest-host disambiguation only decides anything when two
+    // presentations could both claim the element.
+    if (!hosts || hosts.length <= 1) return true;
+    return tvmcpNearestHost(el, hosts) === host;
+  }
+
+  function tvmcpTabText(el) {
+    var t = el.querySelector('[class*="titleText"]');
+    // textContent is the FULL name even when CSS clips it: the tab styles the
+    // title with text-overflow:ellipsis + max-width, which never truncates the
+    // DOM text. Long script names therefore still compare exactly under G1.
+    return tvmcpNorm(t && t.textContent ? t.textContent : el.textContent);
+  }
+
+  // Fail-CLOSED decision: a tier that yields several DIFFERENT texts is
+  // ambiguous and resolves to null, so the save guards refuse rather than
+  // being handed the wrong script name. Identical texts (the fakeTabs mirror,
+  // or a belt-and-braces duplicate) collapse to one answer.
+  function tvmcpDecide(texts, source) {
+    var uniq = [];
+    for (var i = 0; i < texts.length; i++) {
+      if (texts[i] && uniq.indexOf(texts[i]) === -1) uniq.push(texts[i]);
+    }
+    if (uniq.length === 1) return { title: uniq[0], source: source, ambiguous: false };
+    if (uniq.length > 1) return { title: null, source: source, ambiguous: true, candidates: uniq };
+    return null;
+  }
+
+  // Tier 1 — the QA-id anchored title elements, HOST-SCOPED. Two spellings
+  // exist, one per presentation; BOTH are collected together so that a host
+  // somehow carrying both with DIFFERENT texts resolves AMBIGUOUS rather than
+  // picking by DOM order. DELIBERATELY NOT active-tab-aware (2026-08-03, A3):
+  // narrowing by an "active" class would trade a deterministic refusal for a
+  // GUESS resting on class-naming semantics. Cost of refusing is one manual
+  // click; cost of guessing wrong is a destroyed live indicator (4 incidents).
+  function tvmcpTitleAnchors(host, hosts) {
+    var out = [], sel = '[data-qa-id="pine-script-title-button"], [data-qa-id="scripteditor"]';
+    var q = host.chrome.querySelectorAll(sel);
+    for (var i = 0; i < q.length; i++) {
+      if (tvmcpOwned(q[i], host, hosts)) out.push(q[i]);
+    }
+    return out;
+  }
+  function tvmcpAnchorSource(anchors) {
+    var sawTab = false, sawBtn = false;
+    for (var i = 0; i < anchors.length; i++) {
+      if (anchors[i].getAttribute('data-qa-id') === 'scripteditor') sawTab = true; else sawBtn = true;
+    }
+    if (sawTab && sawBtn) return 'qa_id_mixed';
+    return sawBtn ? 'qa_id_title_button' : 'qa_id_scripteditor';
+  }
+  // Tier 2 — active tab(s) in a tab bar inside THIS host. Any tab whose button
+  // carries a DIFFERENT data-qa-id (e.g. the Strategy Tester, which shares the
+  // bottom panel) is excluded so its label can never be mistaken for the
+  // linked script.
+  function tvmcpActiveTabsIn(host, hosts) {
+    var out = [];
+    var tabs = host.chrome.querySelectorAll('[class*="tabbar"] [class*="tab-"], [class*="tabBar"] [class*="tab-"]');
+    for (var k = 0; k < tabs.length; k++) {
+      var tab = tabs[k];
+      if (!tvmcpOwned(tab, host, hosts)) continue;
+      if (!tvmcpIsActiveTab(tab)) continue;
+      var btn = tab.querySelector('button') || tab;
+      var qid = btn.getAttribute ? btn.getAttribute('data-qa-id') : null;
+      if (qid && qid !== 'scripteditor') continue;
+      if (out.indexOf(tab) === -1) out.push(tab);
+    }
+    return out;
+  }
+
+  // Per-host tiered title read. Every tier is scoped to the host's own chrome —
+  // in particular the legacy <h2> tier NO LONGER falls back to the document. On
+  // this build the only <h2> in the page is the OVERLAY's title, so a document
+  // fallback would let the docked host answer with the overlay's script name:
+  // the exact cross-host mix this layer exists to prevent.
+  function tvmcpReadHostTitle(host, hosts) {
+    var i, texts, d;
+    var anchors = tvmcpTitleAnchors(host, hosts);
+    texts = [];
+    for (i = 0; i < anchors.length; i++) texts.push(tvmcpTabText(anchors[i]));
+    d = tvmcpDecide(texts, tvmcpAnchorSource(anchors));
+    if (d) return d;
+    var tabs = tvmcpActiveTabsIn(host, hosts);
+    texts = [];
+    for (i = 0; i < tabs.length; i++) texts.push(tvmcpTabText(tabs[i]));
+    d = tvmcpDecide(texts, 'tabbar_active');
+    if (d) return d;
+    var legacySel = 'h2.label-k49p41Es, h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]';
+    var cands = host.chrome.querySelectorAll(legacySel);
+    texts = [];
+    for (i = 0; i < cands.length; i++) {
+      if (!tvmcpOwned(cands[i], host, hosts)) continue;
+      var t = tvmcpNorm(cands[i].textContent);
+      if (t) texts.push(t);
+    }
+    d = tvmcpDecide(texts, 'legacy_h2');
+    if (d) return d;
+    return { title: null, source: 'none', ambiguous: false };
+  }
+
+  // The host's own save button, when it has one. The overlay renders
+  // '[data-qa-id="pine-script-save-button"]', disabled + 'saved-<hash>' when the
+  // buffer matches the server. This is HOST-LOCAL POSITIVE PROOF of clean.
+  // Returns true (dirty) / false (clean) / null (no readable save control).
+  function tvmcpSaveButtonState(host, hosts) {
+    var b = host.chrome.querySelector('[data-qa-id="pine-script-save-button"]');
+    if (!b || !tvmcpOwned(b, host, hosts)) return null;
+    var cls = String(b.className || '');
+    if (b.disabled === true || /(^|\\s)saved-/.test(cls)) return false;
+    if (/^saved$/i.test(tvmcpDedupe(tvmcpNorm(b.textContent)))) return false;
+    return true;
+  }
+  // Per-host dirty state, fail-CLOSED. Order matters and is load-bearing:
+  //   1. a badge inside THIS host  → dirty
+  //   2. THIS host's own save button reads clean → clean (host-local proof; this
+  //      is the ONLY way a host reads clean while ANOTHER host is dirty, and it
+  //      is what stops the docked editor's sticky badge from permanently
+  //      blocking a legitimate overlay save)
+  //   3. a badge ANYWHERE in the document → dirty (conservative backstop, kept
+  //      from the 2026-08-03 fix: a wider scope can only flip clean→dirty, and
+  //      every consumer treats dirty as "be more careful")
+  //   4. no badge anywhere in the document → clean
+  // Step 4 is strictly STRONGER evidence than the pre-2026-08-04 read (which
+  // returned false when nothing was found across hosts ∪ body), so the
+  // permanently-false-badge failure mode cannot return through this path.
+  function tvmcpHostBadge(host, hosts) {
+    var els = host.chrome.querySelectorAll('button, span, div');
+    for (var e = 0; e < els.length; e++) {
+      if (/^unsaved version$/i.test(tvmcpNorm(els[e].textContent)) && tvmcpOwned(els[e], host, hosts)) return true;
+    }
+    var sb = tvmcpSaveButtonState(host, hosts);
+    if (sb !== null) return sb;
+    var any = document.querySelectorAll('button, span, div');
+    for (var a = 0; a < any.length; a++) {
+      if (/^unsaved version$/i.test(tvmcpNorm(any[a].textContent)) && tvmcpVis(any[a])) return true;
+    }
+    return false;
+  }
+
+  function tvmcpHostReport(hosts) {
+    var out = [];
+    for (var i = 0; i < hosts.length; i++) {
+      var t = tvmcpReadHostTitle(hosts[i], hosts);
+      out.push({
+        editor_host: hosts[i].kind,
+        linked_title: t.title,
+        title_source: t.source,
+        title_ambiguous: !!t.ambiguous,
+        title_candidates: t.candidates || undefined,
+        unsaved_badge: tvmcpHostBadge(hosts[i], hosts),
+        host_conflict: !!hosts[i].conflict,
+        monaco_count: hosts[i].monaco_count
+      });
+    }
+    return out;
+  }
+
+  // ── Flat back-compat API ──
+  // The pre-host-layer helper names, kept because OPEN_SCRIPT_MENU_JS and the
+  // 2026-08-03 safety tests are written against them. Each is now host-aware,
+  // and each degrades to a document-wide scope only when NO host resolves —
+  // which is the old behavior and is safe, because no host means there is no
+  // editor whose identity could be mis-attributed.
+  function tvmcpEditorHosts() {
+    var hs = tvmcpHosts(), out = [];
+    for (var i = 0; i < hs.length; i++) out.push(hs[i].chrome);
+    return out;
+  }
+  function tvmcpScriptTabButtons() {
+    var hs = tvmcpHosts(), out = [], i, j;
+    if (hs.length > 0) {
+      for (i = 0; i < hs.length; i++) {
+        var a = tvmcpTitleAnchors(hs[i], hs);
+        for (j = 0; j < a.length; j++) {
+          if (a[j].getAttribute('data-qa-id') === 'scripteditor' && out.indexOf(a[j]) === -1) out.push(a[j]);
+        }
+      }
+      return out;
+    }
+    var q = document.querySelectorAll('[data-qa-id="scripteditor"]');
+    for (i = 0; i < q.length; i++) if (tvmcpVis(q[i]) && !tvmcpIsFake(q[i])) out.push(q[i]);
+    return out;
+  }
+  function tvmcpActiveEditorTabs() {
+    var hs = tvmcpHosts(), out = [], i, j;
+    for (i = 0; i < hs.length; i++) {
+      var t = tvmcpActiveTabsIn(hs[i], hs);
+      for (j = 0; j < t.length; j++) if (out.indexOf(t[j]) === -1) out.push(t[j]);
+    }
+    if (hs.length === 0) {
+      var pseudo = tvmcpDocPseudoHost();
+      var t2 = tvmcpActiveTabsIn(pseudo, [pseudo]);
+      for (j = 0; j < t2.length; j++) if (out.indexOf(t2[j]) === -1) out.push(t2[j]);
+    }
+    return out;
+  }
+  // A stand-in host covering the whole document, for the no-host fallbacks.
+  function tvmcpDocPseudoHost() {
+    return { kind: 'unknown', chrome: document, container: document, monaco: null,
+             conflict: false, monaco_count: 0 };
+  }
+  // Flat title read (no target). ONE host → that host's title. TWO hosts → the
+  // titles must AGREE, else ambiguous → null with both candidates. NO host →
+  // the legacy document-wide tier chain.
+  function tvmcpReadLinkedTitle() {
+    var hs = tvmcpHosts();
+    if (hs.length === 1) return tvmcpReadHostTitle(hs[0], hs);
+    if (hs.length > 1) {
+      var report = tvmcpHostReport(hs), texts = [], i;
+      for (i = 0; i < report.length; i++) texts.push(report[i].linked_title);
+      var d = tvmcpDecide(texts, 'multi_host');
+      if (d) return d;
+      return { title: null, source: 'multi_host', ambiguous: true, candidates: [] };
+    }
+    var pseudo = tvmcpDocPseudoHost();
+    return tvmcpReadHostTitle(pseudo, [pseudo]);
+  }
+
+  // Fail-CLOSED host selection.
+  //   • exactly one host → that host. A null title is NOT an error here: the
+  //     downstream G1 guard refuses on a null linked_title exactly as it did
+  //     before this layer existed, with its own diagnostic.
+  //   • two or more hosts → a TARGET title is REQUIRED, EVERY host's title must
+  //     be readable and unambiguous, and EXACTLY ONE host may link the target.
+  //     The other host linking something different is fine and is reported.
+  //     Anything else refuses with every candidate reported.
+  function tvmcpSelectHost(target, wantKind) {
+    var hosts = tvmcpHosts();
+    var report = tvmcpHostReport(hosts);
+    var i;
+    if (hosts.length === 0) return { error: 'no_editor_host', hosts: report };
+    for (i = 0; i < hosts.length; i++) {
+      if (hosts[i].conflict) return { error: 'host_classification_conflict', hosts: report };
+    }
+    // The list property carries the ACTUAL host objects, not just the report. Callers that
+    // need to test ownership (compileClickJS) must reuse THESE objects: hosts
+    // are rebuilt fresh on every tvmcpHosts() call, so an identity comparison
+    // against a separately-built array can never match and silently rejects
+    // everything (review 2026-08-04, A1 CRITICAL).
+    function ok(idx) {
+      return { index: idx, host: hosts[idx], report: report[idx], hosts: report, list: hosts };
+    }
+    if (wantKind) {
+      var picks = [];
+      for (i = 0; i < hosts.length; i++) if (hosts[i].kind === wantKind) picks.push(i);
+      if (picks.length === 0) return { error: 'host_kind_absent', hosts: report };
+      if (picks.length > 1) return { error: 'host_kind_duplicated', hosts: report };
+      // An explicit kind names the host, but when a target is ALSO supplied the
+      // two must agree — otherwise the caller's stated intent and its stated
+      // location disagree and only a guess could reconcile them.
+      if (target && tvmcpNorm(String(report[picks[0]].linked_title || '')).toLowerCase()
+            !== tvmcpNorm(String(target)).toLowerCase()) {
+        return { error: 'host_kind_target_mismatch', hosts: report };
+      }
+      // With TWO editors open, acting on one whose own title cannot be read is
+      // the exact state in which a mistake destroys a script — naming the host
+      // does not make an anonymous buffer safe to write. Refuse. (With a SINGLE
+      // host this stays permitted: the pre-existing G1 guard refuses on a null
+      // title and reports the richer title_source/title_candidates diagnostic,
+      // which turning this into a host error would discard.)
+      if (hosts.length > 1
+          && (report[picks[0]].linked_title === null || report[picks[0]].title_ambiguous)) {
+        return { error: 'host_title_unreadable', hosts: report };
+      }
+      return ok(picks[0]);
+    }
+    // A supplied TARGET is validated regardless of how many editors are open.
+    // The single-host short-circuit used to come FIRST, so with one editor open
+    // the caller's target was silently DISCARDED: a call asserting
+    // target="[R.S.] Regime Tile - Universal" against an editor linked to
+    // "JS MidnightEST" selected it anyway, and every downstream guard then
+    // agreed with itself — expect_title is derived from the same host, so it is
+    // a TEMPORAL check ("still linked to what it was linked to"), never a
+    // SPATIAL one. The result was a server-verified save to the wrong script
+    // reported as success:true. And because the overlay is a dismissible
+    // dialog while the docked editor persists, ONE host is the ordinary state —
+    // the target was enforced only in the rare case (review 2026-08-04, A3
+    // CRITICAL; same fail-open class as the 2026-08-03 substring defect).
+    if (!target) {
+      if (hosts.length === 1) return ok(0);
+      return { error: 'multiple_hosts_no_target', hosts: report };
+    }
+    for (i = 0; i < report.length; i++) {
+      if (report[i].linked_title === null || report[i].title_ambiguous) {
+        return { error: 'host_title_unreadable', hosts: report };
       }
     }
-    if (!container && tagged.length > 0) container = tagged[0];
-    if (!container) return null;
+    var want = tvmcpNorm(String(target)).toLowerCase(), hits = [];
+    for (i = 0; i < report.length; i++) {
+      if (tvmcpNorm(report[i].linked_title).toLowerCase() === want) hits.push(i);
+    }
+    if (hits.length === 0) return { error: 'target_not_linked_by_any_host', hosts: report };
+    if (hits.length > 1) return { error: 'target_linked_by_multiple_hosts', hosts: report };
+    return ok(hits[0]);
+  }
+`;
+
+/**
+ * Builds the in-page Monaco finder for ONE resolved host.
+ *
+ * `sel` selects the host and, critically, PROVES the pairing:
+ *   target       — the linked-script title the operation is aimed at
+ *   kind         — 'docked' | 'overlay', an explicit host choice
+ *   expect_title — a title captured in an EARLIER evaluation. The selected host
+ *                  must STILL link exactly this title now, or the bind refuses
+ *                  with monaco_binding_host_title_drift.
+ *
+ * The pairing proof is what makes a two-evaluation flow safe. Reading the title
+ * and binding Monaco are separate CDP round-trips throughout this module; the
+ * DOM can change in between (a panel opens, a dialog closes, TV re-renders).
+ * Without this check a title captured from host A can be reported as the save
+ * target while the bytes are written into host B's buffer.
+ *
+ * Editors are pre-filtered to THIS host before __tvmcpPickEditor runs, so every
+ * one of that function's fallbacks (visible → attached) stays inside the host.
+ * A global fallback there could otherwise select the OTHER host's editor.
+ */
+export function FIND_MONACO_FOR(sel) {
+  return `
+  (function findMonacoEditorInHost() {
+    ${EDITOR_CHROME_JS}
+    var sel = ${JSON.stringify(sel || {})};
+    var pick = tvmcpSelectHost(sel.target || null, sel.kind || null);
+    if (pick.error) return { error: 'monaco_binding_' + pick.error, bind: { hosts: pick.hosts } };
+    var host = pick.host;
+    if (sel.expect_title !== undefined && sel.expect_title !== null) {
+      var now = pick.report.linked_title;
+      var same = now !== null
+        && tvmcpNorm(String(now)).toLowerCase() === tvmcpNorm(String(sel.expect_title)).toLowerCase();
+      if (!same) {
+        return { error: 'monaco_binding_host_title_drift',
+                 bind: { expected: sel.expect_title, actual: now, host: host.kind, hosts: pick.hosts } };
+      }
+    }
+    var container = host.monaco;
     var el = container;
     var fiberKey;
     for (var i = 0; i < 20; i++) {
@@ -118,7 +560,21 @@ export const FIND_MONACO = `
       current = current.return;
     }
     if (!env) return null;
-    var editors = env.editor.getEditors();
+    // env.editor.getEditors() is Monaco's GLOBAL registry — it returns every
+    // instance on the page, including the other host's and the detached 0x0
+    // phantom. Restrict to this host BEFORE picking.
+    var all = env.editor.getEditors();
+    var editors = [], skipped = 0;
+    for (var g = 0; g < all.length; g++) {
+      var gdom = null;
+      try { gdom = typeof all[g].getDomNode === 'function' ? all[g].getDomNode() : null; } catch (e0) {}
+      if (gdom && (host.container.contains(gdom) || gdom.contains(host.container))) editors.push(all[g]);
+      else skipped++;
+    }
+    if (editors.length === 0) {
+      return { error: 'monaco_binding_no_editor_in_host',
+               bind: { host: host.kind, editors_seen: all.length, skipped_other_host: skipped, hosts: pick.hosts } };
+    }
     ${PICK_EDITOR_JS}
     var facts = [];
     for (var e = 0; e < editors.length; e++) {
@@ -134,221 +590,183 @@ export const FIND_MONACO = `
       } catch (err) {}
       facts.push(f);
     }
-    var pick = __tvmcpPickEditor(facts);
-    if (pick.error) return { error: 'monaco_binding_' + pick.error, bind: { editors_seen: editors.length, facts: facts } };
-    return { editor: editors[pick.index], env: env, bind: { mode: pick.mode, index: pick.index, editors_seen: editors.length } };
+    var epick = __tvmcpPickEditor(facts);
+    if (epick.error) {
+      return { error: 'monaco_binding_' + epick.error,
+               bind: { host: host.kind, editors_seen: editors.length, skipped_other_host: skipped, facts: facts } };
+    }
+    return {
+      editor: editors[epick.index], env: env,
+      bind: { mode: epick.mode, index: epick.index, editors_seen: editors.length,
+              skipped_other_host: skipped, host: host.kind,
+              host_title: pick.report.linked_title, hosts_seen: pick.hosts.length }
+    };
   })()
 `;
+}
+
+// Default finder: NO target and NO kind. With one host it binds that host; with
+// TWO hosts open it refuses (monaco_binding_multiple_hosts_no_target) rather
+// than picking by DOM order. Every legacy call site therefore becomes
+// fail-CLOSED the moment a second editor exists, and the guarded paths below
+// pass an explicit host + pairing proof instead.
+export const FIND_MONACO = FIND_MONACO_FOR({});
+
+// Normalizes the caller-facing host options into the in-page selector shape.
+// `target` is the script title the operation is aimed at; `editorHost` is an
+// explicit 'docked'/'overlay' choice. Both optional — with a single editor open
+// neither is needed, which keeps every existing caller working unchanged.
+export function hostSelector(opts = {}, expectTitle) {
+  // BOTH spellings are accepted deliberately. The MCP tool schema exposes
+  // `editor_host` (snake_case, matching every other tool input), while the core
+  // functions are called internally with `editorHost`. Reading only one of them
+  // made the parameter a SILENT NO-OP on the path that actually matters — a
+  // caller naming a host would be served whichever host resolved anyway, which
+  // is the "stated target diverges from the host acted on" failure this layer
+  // exists to prevent (review 2026-08-04, A1 CRITICAL).
+  const kind = opts.editorHost ?? opts.editor_host ?? null;
+  // An empty-string target is NOT a target. Left as '' it would fall through
+  // the `!target` guard as absent in one place and be compared as a literal in
+  // another; normalizing here keeps the two readings identical.
+  const rawTarget = opts.target ?? null;
+  const target = typeof rawTarget === 'string' && rawTarget.trim() === '' ? null : rawTarget;
+  const sel = { target, kind };
+  if (expectTitle !== undefined && expectTitle !== null && String(expectTitle).trim() !== '') {
+    sel.expect_title = expectTitle;
+  }
+  return sel;
+}
 
 // Shared refusal text for a failed/ambiguous instance binding. Only the
 // ambiguity/detached codes are the F-B8 phantom state — a plain "not found"
 // is usually just a closed editor, and blaming the phantom there sends a
 // debugger down the wrong path (review finding m5, 2026-07-22).
-function bindErrorMessage(tool, code) {
-  const phantomState = typeof code === 'string' && /monaco_binding_(ambiguous_|no_attached_editor)/.test(code);
-  if (!phantomState) {
-    return `${tool} refused: ${code} — the Pine editor buffer could not be read or bound (editor closed/collapsed, no Monaco instance yet, or the in-page evaluation failed). This is NOT the split-panel phantom state. Open or expand the Pine Editor (ui_open_panel panel='pine-editor'), then retry.`;
+// HOST codes (2026-08-04) are a THIRD class: the binding was refused because
+// the operation could not be pinned to exactly one editor presentation. Those
+// carry their own message so an operator is not sent chasing a phantom.
+function bindErrorMessage(tool, code, bind) {
+  const raw = typeof code === 'string' ? code : String(code);
+  if (/^monaco_binding_host_title_drift$/.test(raw)) {
+    return `${tool} refused: the editor stopped linking "${bind?.expected ?? '?'}" between reading its title and binding its buffer `
+      + `(it now links ${bind?.actual === null || bind?.actual === undefined ? '<unreadable>' : JSON.stringify(bind.actual)}`
+      + `${bind?.host ? ` in the ${bind.host} editor` : ''}). The title and the buffer must be proven to belong to the SAME editor before any write — `
+      + 'nothing was read or written. Re-check the editor state and retry.';
   }
-  return `${tool} refused: ${code} — the live Monaco editor instances could not be safely bound to the visible Pine editor (split-panel/detached phantom state, F-B8/F-B1 family, live incident 2026-07-22). Reading or writing an arbitrary instance risks fingerprint-clean writes to an off-DOM model while the real editor and the server slot stay stale. Recover: dock the Pine editor into a single visible presentation (or close and reopen the editor panel), then retry.`;
+  if (/^monaco_binding_(no_editor_host|multiple_hosts_no_target|host_title_unreadable|target_not_linked_by_any_host|target_linked_by_multiple_hosts|host_kind_absent|host_kind_duplicated|host_kind_target_mismatch|host_classification_conflict|no_editor_in_host)$/.test(raw)) {
+    if (raw === 'monaco_binding_no_editor_in_host') {
+      return `${tool} refused: the selected ${bind?.host ?? ''} editor host holds no bindable Monaco instance `
+        + `(${bind?.editors_seen ?? '?'} instance(s) on the page, ${bind?.skipped_other_host ?? '?'} belonging to another host or detached). `
+        + 'Refusing rather than binding an instance from a different editor.';
+    }
+    return hostErrorMessage(tool, raw, bind?.hosts);
+  }
+  const phantomState = /monaco_binding_(ambiguous_|no_attached_editor)/.test(raw);
+  if (!phantomState) {
+    return `${tool} refused: ${raw} — the Pine editor buffer could not be read or bound (editor closed/collapsed, no Monaco instance yet, or the in-page evaluation failed). This is NOT the split-panel phantom state. Open or expand the Pine Editor (ui_open_panel panel='pine-editor'), then retry.`;
+  }
+  return `${tool} refused: ${raw} — the live Monaco editor instances could not be safely bound to the visible Pine editor (split-panel/detached phantom state, F-B8/F-B1 family, live incident 2026-07-22). Reading or writing an arbitrary instance risks fingerprint-clean writes to an off-DOM model while the real editor and the server slot stay stale. Recover: dock the Pine editor into a single visible presentation (or close and reopen the editor panel), then retry.`;
 }
 
-// ── Shared in-page prelude: Pine editor chrome resolution ──
-// TradingView Desktop 3.3.0 (live-verified 2026-08-03) moved the editor's
-// linked-script title OUT of the old <h2> header and into the bottom-panel TAB
-// BAR. On that build the document contains ZERO <h2> elements, so every
-// h2-based selector resolved null on a perfectly healthy editor — which made
-// the G1 save guard unsatisfiable and blocked every guarded save path.
-//
-// Every class in the new tab bar carries a per-release hash suffix
-// (tabbar-e9wUhp2L / tab-hvcu2Y0t / titleText-hvcu2Y0t as of 2026-08-03) and
-// WILL churn again. Resolution is therefore anchored on what TradingView does
-// NOT hash, most stable first:
-//   1. data-qa-id="scripteditor" — the Pine Editor tab button's QA id; unique
-//      document-wide and absent from the duplicated tab mirror (see below)
-//   2. un-hashed layout/widget classes (layout__area--bottom, scripteditor,
-//      tv-script-widget) to scope the search to the editor's own panel
-//   3. class STEMS via [class*="…"] for the structural tab-bar fallback
-//   4. the legacy <h2> selectors last — harmless, and TV could revert
-//
-// Two structural traps this must survive:
-//   • "fakeTabs" mirror — TV renders a second, identical tab strip for overflow
-//     measurement at the SAME coordinates, and it reports as visible. Without
-//     excluding it every tab-bar read looks ambiguous (2 identical candidates).
-//   • The tab bar is a SIBLING of the Monaco widget, not an ancestor or
-//     descendant. Scoping to '[class*="pine-editor"]' matches only the
-//     .monaco-editor node, whose subtree contains neither the title nor the
-//     "Unsaved version" badge — the old dirty-badge scope was broken the same
-//     way and silently reported unsaved_badge:false on a dirty buffer.
-export const EDITOR_CHROME_JS = `
-  function tvmcpNorm(s) { return (s || '').replace(/\\s+/g, ' ').trim(); }
-  function tvmcpVis(el) { return !!(el && el.offsetParent !== null); }
-  function tvmcpIsFake(el) { return !!(el && el.closest && el.closest('[class*="fakeTab"]')); }
-  // Does this tab carry a class TOKEN that MARKS it active?
-  // Deliberately token-anchored, NOT a substring test. A naive /active/i also
-  // matches "inactive-hvcu2Y0t" — so when TradingView marks the live tab with a
-  // different vocabulary (selected-/current-) and the dead one with "inactive-",
-  // a substring test selects the explicitly-INACTIVE tab and Tier 2 hands the
-  // save guards a WRONG non-null title on a perfectly healthy editor. That is
-  // the fail-OPEN this whole layer exists to prevent (review 2026-08-03, A3).
-  // Unrecognised markings match nothing → the tier yields no candidate → null.
-  function tvmcpIsActiveTab(el) {
-    var toks = String((el && el.className) || '').split(/\\s+/);
-    for (var i = 0; i < toks.length; i++) {
-      if (/^(is)?active(-|$)/i.test(toks[i])) return true;
-    }
-    return false;
-  }
-  // Host subtrees holding the editor CHROME (tab bar + badges): the docked
-  // bottom panel area, and/or the dialog when the editor floats as an overlay.
-  function tvmcpEditorHosts() {
-    var hosts = [], mon = document.querySelectorAll('.monaco-editor');
-    function add(h) { if (h && hosts.indexOf(h) === -1) hosts.push(h); }
-    for (var m = 0; m < mon.length; m++) {
-      if (!tvmcpVis(mon[m])) continue;
-      var isPine = /pine-editor-monaco/.test(String(mon[m].className || ''))
-        || !!mon[m].closest('[class*="scripteditor"], [class*="tv-script-widget"]');
-      var dlg = mon[m].closest('[role="dialog"], [class*="dialog"], [data-dialog-name]');
-      if (!isPine && !dlg) continue;
-      add(dlg);
-      add(mon[m].closest('[class*="layout__area--bottom"]'));
-    }
-    return hosts;
-  }
-  function tvmcpTabText(el) {
-    var t = el.querySelector('[class*="titleText"]');
-    // textContent is the FULL name even when CSS clips it: the tab styles the
-    // title with text-overflow:ellipsis + max-width, which never truncates the
-    // DOM text. Long script names therefore still compare exactly under G1.
-    return tvmcpNorm(t && t.textContent ? t.textContent : el.textContent);
-  }
-  // Tier 1 — the QA-id anchored Pine Editor tab button(s).
-  // DELIBERATELY NOT active-tab-aware (decision recorded 2026-08-03, A3 review).
-  // If TradingView ever renders two visible scripteditor anchors, every anchor
-  // is collected and the differing texts make the read AMBIGUOUS → null → the
-  // guards refuse and report both candidates. Narrowing this tier by an
-  // "active" class would trade a deterministic refusal for a GUESS resting on
-  // class-naming semantics for a DOM state that has never been observed live
-  // (anchor_count was 1 document-wide across 4 tabs on TV Desktop 3.3.0.7992).
-  // Do not add that heuristic here without live DOM evidence of the two-script-
-  // tab markup: the cost of refusing is one manual click, the cost of guessing
-  // wrong is a destroyed live indicator (4 prior incidents).
-  function tvmcpScriptTabButtons() {
-    var out = [], q = document.querySelectorAll('[data-qa-id="scripteditor"]');
-    for (var i = 0; i < q.length; i++) {
-      if (tvmcpVis(q[i]) && !tvmcpIsFake(q[i])) out.push(q[i]);
-    }
-    return out;
-  }
-  // Tier 2 — active tab(s) in a tab bar inside an editor host. Any tab whose
-  // button carries a DIFFERENT data-qa-id (e.g. the Strategy Tester, which
-  // shares the bottom panel) is excluded so its label can never be mistaken
-  // for the linked script.
-  function tvmcpActiveEditorTabs() {
-    var hosts = tvmcpEditorHosts(), out = [];
-    for (var h = 0; h < hosts.length; h++) {
-      var tabs = hosts[h].querySelectorAll('[class*="tabbar"] [class*="tab-"], [class*="tabBar"] [class*="tab-"]');
-      for (var k = 0; k < tabs.length; k++) {
-        var tab = tabs[k];
-        if (!tvmcpVis(tab) || tvmcpIsFake(tab)) continue;
-        if (!tvmcpIsActiveTab(tab)) continue;
-        var btn = tab.querySelector('button') || tab;
-        var qid = btn.getAttribute ? btn.getAttribute('data-qa-id') : null;
-        if (qid && qid !== 'scripteditor') continue;
-        if (out.indexOf(tab) === -1) out.push(tab);
-      }
-    }
-    return out;
-  }
-  // Fail-CLOSED decision: a tier that yields several DIFFERENT texts is
-  // ambiguous and resolves to null, so the save guards refuse rather than
-  // being handed the wrong script name. Identical texts (the fakeTabs mirror,
-  // or a belt-and-braces duplicate) collapse to one answer.
-  function tvmcpDecide(texts, source) {
-    var uniq = [];
-    for (var i = 0; i < texts.length; i++) {
-      if (texts[i] && uniq.indexOf(texts[i]) === -1) uniq.push(texts[i]);
-    }
-    if (uniq.length === 1) return { title: uniq[0], source: source, ambiguous: false };
-    if (uniq.length > 1) return { title: null, source: source, ambiguous: true, candidates: uniq };
-    return null;
-  }
-  function tvmcpReadLinkedTitle() {
-    var i, texts;
-    var btns = tvmcpScriptTabButtons();
-    texts = [];
-    for (i = 0; i < btns.length; i++) texts.push(tvmcpTabText(btns[i]));
-    var d = tvmcpDecide(texts, 'qa_id_scripteditor');
-    if (d) return d;
-    var tabs = tvmcpActiveEditorTabs();
-    texts = [];
-    for (i = 0; i < tabs.length; i++) texts.push(tvmcpTabText(tabs[i]));
-    d = tvmcpDecide(texts, 'tabbar_active');
-    if (d) return d;
-    // Legacy <h2> header (pre-3.3.0 builds, and if TradingView reverts).
-    var hosts = tvmcpEditorHosts(); hosts.push(document);
-    var legacySel = 'h2.label-k49p41Es, h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]';
-    texts = [];
-    for (var h = 0; h < hosts.length; h++) {
-      var cands = hosts[h].querySelectorAll(legacySel);
-      for (i = 0; i < cands.length; i++) {
-        if (tvmcpVis(cands[i])) { var t = tvmcpNorm(cands[i].textContent); if (t) texts.push(t); }
-      }
-    }
-    d = tvmcpDecide(texts, 'legacy_h2');
-    if (d) return d;
-    return { title: null, source: 'none', ambiguous: false };
-  }
-`;
-
-// ── Editor-state helper: linked-script title + dirty badge ──
+// ── Editor-state helper: linked-script title + dirty badge, PER HOST ──
 // The linked-script title is the ONLY reliable indicator of which script a save
-// would write (G1). Resolution + the traps it survives are documented above.
-const READ_EDITOR_HEADER = `
+// would write (G1). It is now resolved from ONE selected host, together with
+// that same host's dirty badge — never mixed across presentations.
+function readEditorHeaderJs(sel) {
+  return `
   (function() {
     ${EDITOR_CHROME_JS}
-    var resolved = tvmcpReadLinkedTitle();
-    // The "Unsaved version" badge lives in the editor widget's right panel —
-    // a SIBLING of Monaco — so it is searched across the editor hosts, never
-    // inside the .monaco-editor node (which is what the old scope resolved to,
-    // making this flag permanently false).
-    // document.body is appended UNCONDITIONALLY, not only when no host resolved.
-    // That is deliberate, not an oversight: this is an OR-search, so a wider
-    // scope can only flip dirty false→true, and every consumer treats true as
-    // "be more careful" (refuse the save / do not claim the badge cleared).
-    // A false NEGATIVE is the dangerous direction — it is what made this flag
-    // permanently false before — and host-only scoping would reintroduce it in
-    // any presentation whose badge sits outside the resolved host (the overlay
-    // case is unverified). Cost of the backstop is a wider DOM walk when the
-    // buffer is clean; benefit is that the unsafe direction stays unreachable.
-    var scopes = tvmcpEditorHosts();
-    scopes.push(document.body);
-    var dirty = false;
-    for (var s = 0; s < scopes.length && !dirty; s++) {
-      var els = scopes[s].querySelectorAll('button, span, div');
-      for (var e = 0; e < els.length; e++) {
-        if (/^unsaved version$/i.test(tvmcpNorm(els[e].textContent)) && tvmcpVis(els[e])) { dirty = true; break; }
-      }
+    var sel = ${JSON.stringify(sel || {})};
+    var pick = tvmcpSelectHost(sel.target || null, sel.kind || null);
+    if (pick.error) {
+      return {
+        linked_title: null, unsaved_badge: null, title_source: 'unavailable',
+        title_ambiguous: false, editor_host: null,
+        host_error: pick.error, hosts: pick.hosts,
+      };
     }
+    var r = pick.report;
     return {
-      linked_title: resolved.title,
-      unsaved_badge: dirty,
-      title_source: resolved.source,
-      title_ambiguous: !!resolved.ambiguous,
-      title_candidates: resolved.candidates || undefined,
+      linked_title: r.linked_title,
+      unsaved_badge: r.unsaved_badge,
+      title_source: r.title_source,
+      title_ambiguous: r.title_ambiguous,
+      title_candidates: r.title_candidates,
+      editor_host: r.editor_host,
+      host_conflict: r.host_conflict,
+      hosts: pick.hosts,
     };
   })()
 `;
+}
 
-export async function getEditorState() {
-  const state = await evaluate(READ_EDITOR_HEADER);
+/**
+ * Reads the linked title + dirty badge of ONE host.
+ *
+ * `opts.target`    — the script title the operation is aimed at (selects among
+ *                    hosts; required when two editors are open)
+ * `opts.editorHost`— 'docked' | 'overlay', an explicit host choice
+ *
+ * With a single editor open this behaves exactly as before and additionally
+ * reports `editor_host`. With TWO editors open and no target it returns
+ * host_error='multiple_hosts_no_target' and a null title, so every G1 guard
+ * refuses instead of reading whichever host happened to answer first.
+ */
+export async function getEditorState(opts = {}) {
+  // hostSelector, NOT an inline copy: it is the single place that accepts BOTH
+  // the snake_case `editor_host` the MCP tools send and the camelCase
+  // `editorHost` used internally. An inline copy reading one spelling is how
+  // the parameter silently became a no-op (review 2026-08-04, A1/A2).
+  const sel = hostSelector(opts);
+  const state = await evaluate(readEditorHeaderJs(sel));
   // unsaved_badge is null — NOT false — when the state could not be read.
   // "Unreadable" must never be reported as "clean": a consumer that treats a
   // falsy badge as proof the buffer is clean would claim success it never
-  // observed (the permanently-false-badge failure this fix removed). Every
-  // existing consumer coerces with !!state?.unsaved_badge, so null behaves
+  // observed (the permanently-false-badge failure the 2026-08-03 fix removed).
+  // Every existing consumer coerces with !!state?.unsaved_badge, so null behaves
   // exactly as false there; only the strict === false check in neutralizeBuffer
   // can distinguish "observed clean" from "never observed".
-  return state || { linked_title: null, unsaved_badge: null, title_source: 'unavailable', title_ambiguous: false };
+  return state || {
+    linked_title: null, unsaved_badge: null, title_source: 'unavailable',
+    title_ambiguous: false, editor_host: null,
+  };
+}
+
+/** Every Pine editor presentation currently open, with its own title + badge. */
+export async function listEditorHosts() {
+  const res = await evaluate(`
+    (function() {
+      ${EDITOR_CHROME_JS}
+      return { hosts: tvmcpHostReport(tvmcpHosts()) };
+    })()
+  `);
+  return res?.hosts || [];
+}
+
+// Human-readable refusal for a failed host selection. These are the fail-closed
+// outcomes of the two-editor case; each names the fix, and every one reports the
+// candidates so the operator can see both scripts rather than guess.
+export function hostErrorMessage(tool, code, hosts) {
+  const list = (hosts || [])
+    .map((h) => `${h.editor_host}: ${h.linked_title === null ? '<unreadable>' : JSON.stringify(h.linked_title)}`
+      + `${h.title_ambiguous ? ' (AMBIGUOUS: ' + JSON.stringify(h.title_candidates || []) + ')' : ''}`
+      + `${h.unsaved_badge ? ' [dirty]' : ''}`)
+    .join(' | ') || 'none';
+  const map = {
+    no_editor_host: 'no Pine editor presentation is open (no visible, attached Monaco in either the docked bottom panel or an overlay dialog)',
+    multiple_hosts_no_target: 'TWO Pine editors are open and this call did not name which script it targets — refusing rather than picking one by DOM order',
+    host_title_unreadable: 'TWO Pine editors are open and at least one of their linked titles could not be read unambiguously — the pairing cannot be proven',
+    target_not_linked_by_any_host: 'no open editor is linked to the requested script',
+    target_linked_by_multiple_hosts: 'BOTH open editors are linked to the requested script — which one a save would write is genuinely ambiguous',
+    host_kind_absent: 'the requested editor_host is not open',
+    host_kind_duplicated: 'more than one editor matches the requested editor_host',
+    host_kind_target_mismatch: 'the requested editor_host is not linked to the requested script',
+    host_classification_conflict: 'an editor could not be classified as docked or overlay (it satisfies both) — refusing to guess',
+    host_title_drift: 'the selected host stopped linking the expected script between reading its title and binding its buffer',
+  };
+  const why = map[String(code).replace(/^monaco_binding_/, '')] || String(code);
+  return `${tool} refused: ${why}. Open editors — ${list}. `
+    + 'Resolve by closing the editor you are not targeting, or name the target explicitly '
+    + '(pass the script title, or editor_host="docked"|"overlay"). A save guard is never handed a guessed target.';
 }
 
 /**
@@ -358,28 +776,36 @@ export async function getEditorState() {
  *   'hidden'  — container exists but is not visible (collapsed panel)
  *   'closed'  — no Monaco container in the DOM at all
  */
-export async function getEditorPresentation() {
+export async function getEditorPresentation(opts = {}) {
+  // hostSelector, NOT an inline copy: it is the single place that accepts BOTH
+  // the snake_case `editor_host` the MCP tools send and the camelCase
+  // `editorHost` used internally. An inline copy reading one spelling is how
+  // the parameter silently became a no-op (review 2026-08-04, A1/A2).
+  const sel = hostSelector(opts);
   const res = await evaluate(`
     (function() {
-      var tagged = document.querySelectorAll('.monaco-editor.pine-editor-monaco');
-      for (var t = 0; t < tagged.length; t++) {
-        if (tagged[t].offsetParent !== null) {
-          var inBottom = !!tagged[t].closest('[class*="layout__area--bottom"]');
-          var inDialog = !!tagged[t].closest('[role="dialog"], [class*="dialog"], [data-dialog-name]');
-          return {
-            presentation: inDialog && !inBottom ? 'overlay' : 'docked',
-            width: tagged[t].offsetWidth, height: tagged[t].offsetHeight,
-          };
-        }
+      ${EDITOR_CHROME_JS}
+      var sel = ${JSON.stringify(sel)};
+      var hosts = tvmcpHosts();
+      // 'both' is a REAL state on TV Desktop 3.3.0 (legend {} "Source code"
+      // opens an overlay while the docked editor keeps its own link). It used
+      // to be reported as whichever presentation matched first, which is how a
+      // caller could gate on 'docked' while acting on the overlay.
+      if (hosts.length > 1 && !sel.target && !sel.kind) {
+        var kinds = [];
+        for (var k = 0; k < hosts.length; k++) kinds.push(hosts[k].kind);
+        return { presentation: 'both', hosts: kinds, width: 0, height: 0 };
       }
-      var all = document.querySelectorAll('.monaco-editor');
-      for (var a = 0; a < all.length; a++) {
-        if (all[a].offsetParent === null) continue;
-        if (all[a].closest('[role="dialog"], [class*="dialog"], [data-dialog-name]')) {
-          return { presentation: 'overlay', width: all[a].offsetWidth, height: all[a].offsetHeight };
-        }
+      if (hosts.length > 0) {
+        var pick = tvmcpSelectHost(sel.target || null, sel.kind || null);
+        if (pick.error) return { presentation: 'ambiguous', host_error: pick.error, width: 0, height: 0 };
+        return { presentation: pick.host.kind,
+                 width: pick.host.monaco.offsetWidth, height: pick.host.monaco.offsetHeight };
       }
-      if (tagged.length > 0) return { presentation: 'hidden', width: 0, height: 0 };
+      // No VISIBLE host. Distinguish a collapsed panel from a closed editor.
+      if (document.querySelectorAll('.monaco-editor.pine-editor-monaco').length > 0) {
+        return { presentation: 'hidden', width: 0, height: 0 };
+      }
       return { presentation: 'closed', width: 0, height: 0 };
     })()
   `);
@@ -393,38 +819,108 @@ export async function getEditorPresentation() {
 //                  chain — but ALWAYS reports committed_save honestly.
 // Text matching collapses whitespace and tolerates nested-span doubling
 // ("Add to chartAdd to chart") — see ui_click defect, 2026-07-11.
-function compileClickJS(mode) {
+// HOST SCOPING (2026-08-04): the scan was document-wide. With an overlay open,
+// the ONLY save-class button in the document belongs to the OVERLAY — so a
+// commit aimed at the DOCKED script would have clicked the overlay's save
+// button and written the wrong script. Live-verified this evening: the docked
+// presentation renders no save-class button at all, the overlay's
+// [data-qa-id="pine-script-save-button"] sits outside the docked chrome, and
+// the two chromes are disjoint.
+// Controls are searched in the selected host FIRST. A document-wide fallback is
+// kept — the docked "Add to chart" control has never been observed while an
+// overlay was open, so its exact placement is unproven and a strict host-only
+// scope could silently disable compiling — but that fallback REFUSES any
+// control owned by a DIFFERENT host. Unowned controls (outside every host
+// chrome) are used and reported as such, never silently.
+export function compileClickJS(mode, sel) {
   return `
     (function() {
-      function norm(s) { return (s || '').replace(/\\s+/g, ' ').trim(); }
-      function dedupe(s) {
-        if (s.length > 0 && s.length % 2 === 0) {
-          var h = s.substring(0, s.length / 2);
-          if (h + h === s) return h;
+      ${EDITOR_CHROME_JS}
+      var sel = ${JSON.stringify(sel || {})};
+      var pick = tvmcpSelectHost(sel.target || null, sel.kind || null);
+      if (pick.error) return { clicked: null, committed_save: false, host_error: pick.error, hosts: pick.hosts };
+      // pick.list — NOT a fresh tvmcpHosts() call. Host objects are rebuilt on
+      // every call, so ownership tested against a separately-built array never
+      // matches and every control is rejected as foreign (A1 CRITICAL).
+      var host = pick.host, hosts = pick.list;
+      if (sel.expect_title !== undefined && sel.expect_title !== null) {
+        var now = pick.report.linked_title;
+        if (now === null || tvmcpNorm(String(now)).toLowerCase() !== tvmcpNorm(String(sel.expect_title)).toLowerCase()) {
+          return { clicked: null, committed_save: false, host_error: 'host_title_drift',
+                   expected: sel.expect_title, actual: now, hosts: pick.hosts };
         }
-        return s;
       }
-      var saveFree = null, saveFreeLabel = null, saveAndAdd = null, pineSave = null, pineSaveLabel = null;
-      var btns = document.querySelectorAll('button');
-      for (var i = 0; i < btns.length; i++) {
-        var b = btns[i];
-        if (b.offsetParent === null) continue;
-        var text = dedupe(norm(b.textContent));
-        if (!saveAndAdd && /^save and add to chart$/i.test(text)) { saveAndAdd = b; continue; }
-        if (!saveFree && /^(add to chart|update on chart)$/i.test(text)) { saveFree = b; saveFreeLabel = text; continue; }
-        if (!pineSave && b.className.indexOf('saveButton') !== -1) { pineSave = b; pineSaveLabel = text || 'Pine Save'; }
+      function classify(scope, requireOwned) {
+        var r = { saveFree: null, saveFreeLabel: null, saveAndAdd: null, pineSave: null, pineSaveLabel: null, foreign: [] };
+        var btns = scope.querySelectorAll('button');
+        for (var i = 0; i < btns.length; i++) {
+          var b = btns[i];
+          if (b.offsetParent === null) continue;
+          var text = tvmcpDedupe(tvmcpNorm(b.textContent));
+          var isSaveAdd = /^save and add to chart$/i.test(text);
+          var isFree = /^(add to chart|update on chart)$/i.test(text);
+          var isSave = String(b.className || '').indexOf('saveButton') !== -1
+            || b.getAttribute('data-qa-id') === 'pine-script-save-button';
+          if (!isSaveAdd && !isFree && !isSave) continue;
+          var owner = tvmcpNearestHost(b, hosts);
+          if (requireOwned && owner !== host) continue;
+          if (!requireOwned && owner && owner !== host) { r.foreign.push(text || 'save'); continue; }
+          if (isSaveAdd) { if (!r.saveAndAdd) r.saveAndAdd = b; continue; }
+          if (isFree) { if (!r.saveFree) { r.saveFree = b; r.saveFreeLabel = text; } continue; }
+          if (!r.pineSave) { r.pineSave = b; r.pineSaveLabel = text || 'Pine Save'; }
+        }
+        return r;
+      }
+      var scope_used = 'host';
+      var c = classify(host.chrome, true);
+      if (!c.saveFree && !c.saveAndAdd && !c.pineSave) {
+        c = classify(document, false);
+        scope_used = 'document_unowned';
+        if (!c.saveFree && !c.saveAndAdd && !c.pineSave && c.foreign.length > 0) {
+          return { clicked: null, committed_save: false, host_error: 'controls_belong_to_other_host',
+                   foreign_controls: c.foreign, hosts: pick.hosts };
+        }
       }
       var mode = ${JSON.stringify(mode)};
-      if (saveFree) { saveFree.click(); return { clicked: saveFreeLabel, committed_save: false }; }
-      var avail = [];
-      if (saveAndAdd) avail.push('Save and add to chart');
-      if (pineSave) avail.push(pineSaveLabel);
-      if (mode === 'save_free_only') {
-        return { clicked: null, committed_save: false, save_actions_available: avail };
+      var meta = { editor_host: host.kind, control_scope: scope_used };
+      // An UNOWNED control sits outside every host chrome, so which editor it
+      // belongs to is a GUESS. Save-free clicks may proceed on a guess — the
+      // worst case is rendering the wrong buffer on the chart, which is
+      // reversible and visible. A SAVE may not: guessing there is how a live
+      // script gets overwritten. So committing is refused outside the host
+      // scope entirely (review 2026-08-04, A2 HIGH — the fallback exists only
+      // because the docked add/compile control's placement while an overlay is
+      // open has never been observed live, and disabling compiling on an
+      // unproven assumption is its own failure).
+      var unowned = scope_used === 'document_unowned';
+      if (c.saveFree) {
+        c.saveFree.click();
+        return { clicked: c.saveFreeLabel, committed_save: false, editor_host: meta.editor_host, control_scope: meta.control_scope };
       }
-      if (saveAndAdd) { saveAndAdd.click(); return { clicked: 'Save and add to chart', committed_save: true }; }
-      if (pineSave) { pineSave.click(); return { clicked: pineSaveLabel, committed_save: true }; }
-      return { clicked: null, committed_save: false, save_actions_available: avail };
+      var avail = [];
+      if (c.saveAndAdd) avail.push('Save and add to chart');
+      if (c.pineSave) avail.push(c.pineSaveLabel);
+      if (mode === 'save_free_only') {
+        return { clicked: null, committed_save: false, save_actions_available: avail,
+                 editor_host: meta.editor_host, control_scope: meta.control_scope };
+      }
+      if (unowned && (c.saveAndAdd || c.pineSave)) {
+        return { clicked: null, committed_save: false, save_actions_available: avail,
+                 editor_host: meta.editor_host, control_scope: meta.control_scope,
+                 host_error: 'save_control_not_owned_by_host' };
+      }
+      if (c.saveAndAdd) {
+        c.saveAndAdd.click();
+        return { clicked: 'Save and add to chart', committed_save: true,
+                 editor_host: meta.editor_host, control_scope: meta.control_scope };
+      }
+      if (c.pineSave) {
+        c.pineSave.click();
+        return { clicked: c.pineSaveLabel, committed_save: true,
+                 editor_host: meta.editor_host, control_scope: meta.control_scope };
+      }
+      return { clicked: null, committed_save: false, save_actions_available: avail,
+               editor_host: meta.editor_host, control_scope: meta.control_scope };
     })()
   `;
 }
@@ -434,10 +930,16 @@ function compileClickJS(mode) {
  * Returns true if editor is accessible, false on timeout.
  */
 export async function ensurePineEditorOpen() {
+  // Readiness = at least one editor HOST exists. Deliberately NOT the Monaco
+  // binder: with two editors open the binder correctly REFUSES (it cannot pick
+  // one), and an error object is truthy — a `m !== null` readiness test would
+  // have read that refusal as "open", which is right by luck and wrong by
+  // construction. Host presence is the question actually being asked here, and
+  // it is answered without any selection.
   const already = await evaluate(`
     (function() {
-      var m = ${FIND_MONACO};
-      return m !== null;
+      ${EDITOR_CHROME_JS}
+      return tvmcpHosts().length > 0;
     })()
   `);
   if (already) return true;
@@ -487,7 +989,7 @@ export async function ensurePineEditorOpen() {
 
   for (let i = 0; i < 50; i++) {
     await new Promise(r => setTimeout(r, 200));
-    const ready = await evaluate(`(function() { return ${FIND_MONACO} !== null; })()`);
+    const ready = await evaluate(`(function() { ${EDITOR_CHROME_JS} return tvmcpHosts().length > 0; })()`);
     if (ready) return true;
   }
   return false;
@@ -846,9 +1348,10 @@ export async function check({ source }) {
 
 // ── Functions requiring TradingView connection ──
 
-export async function getSource() {
+export async function getSource(opts = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
+  const sel = hostSelector(opts);
 
   // B1: ASCII-armor the payload in-page and fingerprint it there; verify the
   // fingerprint after decode. One retry on mismatch, then a loud error —
@@ -858,7 +1361,7 @@ export async function getSource() {
     const res = await evaluate(`
       (function() {
         ${CHECKSUM_JS}
-        var m = ${FIND_MONACO};
+        var m = ${FIND_MONACO_FOR(sel)};
         if (!m) return null;
         if (m.error) return { bind_error: m.error, bind: m.bind };
         var v = m.editor.getValue();
@@ -866,14 +1369,16 @@ export async function getSource() {
         var armored = JSON.stringify(v).replace(/[\\u007f-\\uffff]/g, function(ch) {
           return '\\\\u' + ('0000' + ch.charCodeAt(0).toString(16)).slice(-4);
         });
-        return { armored: armored, fp: fp };
+        // The bound host's OWN linked title travels with the bytes, so a caller
+        // can never attribute this source to the other editor's script.
+        return { armored: armored, fp: fp, editor_host: m.bind.host, editor_linked_title: m.bind.host_title };
       })()
     `);
 
     if (res === null || res === undefined) {
       throw new Error('Monaco editor found but getValue() returned null.');
     }
-    if (res.bind_error) throw new Error(bindErrorMessage('pine_get_source', res.bind_error));
+    if (res.bind_error) throw new Error(bindErrorMessage('pine_get_source', res.bind_error, res.bind));
 
     let source;
     try {
@@ -891,6 +1396,8 @@ export async function getSource() {
         char_count: source.length,
         fingerprint: { chars: local.chars, non_ascii: local.non_ascii, sum32: local.sum32 },
         transport: 'ascii_armored_verified',
+        editor_host: res.editor_host ?? null,
+        editor_linked_title: res.editor_linked_title ?? null,
       };
     }
     lastMismatch = `in-page fingerprint {chars:${res.fp.chars}, sum32:${res.fp.sum32}, non_ascii:${res.fp.non_ascii}} vs received {chars:${local.chars}, sum32:${local.sum32}, non_ascii:${local.non_ascii}}`;
@@ -907,9 +1414,17 @@ export async function getSource() {
 // ONE setValue — no giant expression ever crosses the wire.
 const SET_SOURCE_CHUNK = 30000;
 
-export async function setSource({ source }) {
+export async function setSource({ source, ...opts }) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
+
+  // Resolve the host BEFORE writing, and pin every subsequent evaluation to it
+  // with a pairing proof. Previously the write and the title read were separate
+  // resolutions, so `editor_linked_title` on the result could name a different
+  // editor than the one that received the bytes.
+  const pre = await getEditorState(opts);
+  if (pre?.host_error) throw new Error(hostErrorMessage('pine_set_source', pre.host_error, pre.hosts) + ' Nothing was written.');
+  const sel = hostSelector(opts, pre?.linked_title);
 
   let set;
   let method;
@@ -917,11 +1432,11 @@ export async function setSource({ source }) {
     method = 'direct';
     set = await evaluate(`
       (function() {
-        var m = ${FIND_MONACO};
+        var m = ${FIND_MONACO_FOR(sel)};
         if (!m) return { ok: false, reason: 'monaco_not_found' };
-        if (m.error) return { ok: false, reason: m.error };
+        if (m.error) return { ok: false, reason: m.error, bind: m.bind };
         m.editor.setValue(${toAsciiJson(source)});
-        return { ok: true, bind_mode: m.bind.mode };
+        return { ok: true, bind_mode: m.bind.mode, editor_host: m.bind.host, editor_linked_title: m.bind.host_title };
       })()
     `);
   } else {
@@ -934,20 +1449,20 @@ export async function setSource({ source }) {
     }
     set = await evaluate(`
       (function() {
-        var m = ${FIND_MONACO};
+        var m = ${FIND_MONACO_FOR(sel)};
         var staged = (window.__tvmcp_stage || []).join('');
         delete window.__tvmcp_stage;
         if (!m) return { ok: false, reason: 'monaco_not_found' };
-        if (m.error) return { ok: false, reason: m.error };
+        if (m.error) return { ok: false, reason: m.error, bind: m.bind };
         m.editor.setValue(staged);
-        return { ok: true, bind_mode: m.bind.mode };
+        return { ok: true, bind_mode: m.bind.mode, editor_host: m.bind.host, editor_linked_title: m.bind.host_title };
       })()
     `);
   }
 
   if (!set?.ok) {
     if (set?.reason && set.reason !== 'monaco_not_found') {
-      throw new Error(bindErrorMessage('pine_set_source', set.reason) + ' Nothing was written.');
+      throw new Error(bindErrorMessage('pine_set_source', set.reason, set.bind) + ' Nothing was written.');
     }
     throw new Error('Monaco found but setValue() failed.');
   }
@@ -957,7 +1472,7 @@ export async function setSource({ source }) {
   const pageFp = await evaluate(`
     (function() {
       ${CHECKSUM_JS}
-      var m = ${FIND_MONACO};
+      var m = ${FIND_MONACO_FOR(sel)};
       if (!m || m.error) return null;
       return __tvmcpChecksum(m.editor.getValue());
     })()
@@ -984,7 +1499,6 @@ export async function setSource({ source }) {
     );
   }
 
-  const state = await getEditorState().catch(() => null);
   return {
     success: true,
     lines_set: source.split('\n').length,
@@ -992,23 +1506,34 @@ export async function setSource({ source }) {
     bind_mode: set.bind_mode,
     buffer_verified: true,
     fingerprint: { chars: localFp.chars, non_ascii: localFp.non_ascii, sum32: localFp.sum32 },
-    editor_linked_title: state?.linked_title ?? null,
+    // Reported by the SAME evaluation that performed the write, not a separate
+    // later read — this title provably belongs to the buffer that was written.
+    editor_host: set.editor_host ?? null,
+    editor_linked_title: set.editor_linked_title ?? null,
     save_target_note: 'Setting source does NOT change the editor\'s save target. A save now writes the linked script above.',
   };
 }
 
-export async function compile({ commit = false } = {}) {
+export async function compile({ commit = false, ...opts } = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
-  const state = await getEditorState().catch(() => null);
+  const state = await getEditorState(opts).catch(() => null);
+  if (state?.host_error) {
+    return {
+      success: false, needs_native_open: false, editor_linked_title: null,
+      error: hostErrorMessage('pine_compile', state.host_error, state.hosts) + ' Nothing was clicked.',
+    };
+  }
+  // Every later evaluation is pinned to the host this title came from.
+  const sel = hostSelector(opts, state?.linked_title);
 
   // F-B8: when a save is authorized, capture the pre-save state BEFORE any
   // click — a commit that cannot be server-verified afterwards is refused
   // up front rather than reported on faith.
   let pre = null;
   if (commit) {
-    pre = await captureSavePreState();
+    pre = await captureSavePreState(sel);
     if (!pre.ok) {
       return {
         success: false,
@@ -1019,7 +1544,18 @@ export async function compile({ commit = false } = {}) {
     }
   }
 
-  const clicked = await evaluate(compileClickJS(commit ? 'commit' : 'save_free_only'));
+  const clicked = await evaluate(compileClickJS(commit ? 'commit' : 'save_free_only', sel));
+  if (clicked?.host_error) {
+    return {
+      success: false, needs_native_open: false,
+      editor_linked_title: state?.linked_title ?? null,
+      error: clicked.host_error === 'controls_belong_to_other_host'
+        ? `pine_compile refused: the only compile/save controls found (${(clicked.foreign_controls || []).join(', ')}) belong to a DIFFERENT Pine editor than the one this call targets ("${state?.linked_title ?? 'unknown'}"). Clicking them would act on the other script. Nothing was clicked.`
+        : clicked.host_error === 'save_control_not_owned_by_host'
+        ? `pine_compile refused the commit: the only save controls found (${(clicked.save_actions_available || []).join(', ')}) sit OUTSIDE the ${clicked.editor_host} editor's own chrome, so which script they would save is a guess. Nothing was clicked. Save from the editor directly, or use pine_save.`
+        : hostErrorMessage('pine_compile', clicked.host_error, clicked.hosts) + ' Nothing was clicked.',
+    };
+  }
 
   if (!clicked?.clicked) {
     const avail = clicked?.save_actions_available || [];
@@ -1052,12 +1588,12 @@ export async function compile({ commit = false } = {}) {
     // commit=true and no button → last-resort Ctrl+Enter (save-and-add hotkey).
     // Verify keyboard focus is in a visible editor first (Fable review): a
     // blind focus() no-ops on a hidden subtree and Ctrl+Enter would hit the chart.
-    const focus = await evaluate(FOCUS_VERIFY_JS);
+    const focus = await evaluate(focusVerifyJs(sel));
     if (!focus?.ok) {
       return {
         success: false, needs_native_open: dirtyNoControls,
         editor_linked_title: state?.linked_title ?? null,
-        error: `Refusing the Ctrl+Enter commit fallback: could not confirm focus in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}). It would risk saving the chart LAYOUT. Expand the editor and retry.`,
+        error: `Refusing the Ctrl+Enter commit fallback: could not confirm focus in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}${focus?.reason ? `, reason=${focus.reason}` : ''}). It would risk saving the chart LAYOUT, or landing the keystroke in a different editor than the one verified. Expand the editor and retry.`,
       };
     }
     const c = await getClient();
@@ -1127,6 +1663,8 @@ export async function compile({ commit = false } = {}) {
   return {
     success: true,
     button_clicked: clicked.clicked,
+    editor_host: clicked.editor_host ?? state?.editor_host ?? null,
+    control_scope: clicked.control_scope,
     committed_save: clicked.committed_save,
     save_target: undefined,
     saved_with_dialog: undefined,
@@ -1134,15 +1672,16 @@ export async function compile({ commit = false } = {}) {
   };
 }
 
-export async function getErrors() {
+export async function getErrors(opts = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
+  const sel = hostSelector(opts);
 
   const errors = await evaluate(`
     (function() {
-      var m = ${FIND_MONACO};
+      var m = ${FIND_MONACO_FOR(sel)};
       if (!m) return [];
-      if (m.error) return { bind_error: m.error };
+      if (m.error) return { bind_error: m.error, bind: m.bind };
       var model = m.editor.getModel();
       if (!model) return [];
       var markers = m.env.editor.getModelMarkers({ resource: model.uri });
@@ -1179,11 +1718,18 @@ export async function getErrors() {
 // focus is TradingView's SAVE-LAYOUT hotkey — the silent wrong-surface write
 // this guards. Uses Monaco's own hasTextFocus() + a getDomNode() visibility
 // check (fallback: activeElement inside the editor dom).
-const FOCUS_VERIFY_JS = `
+// HOST PAIRING (2026-08-04): this focuses the instance that the subsequent
+// CDP Input.dispatchKeyEvent (Ctrl+S / Ctrl+Enter) will hit — key events go to
+// whatever holds focus, page-wide. Focusing an instance chosen independently of
+// the title read is precisely how a verified target and an actuated target
+// diverge, so the host + expected title are threaded in and the bind refuses on
+// drift.
+function focusVerifyJs(sel) {
+  return `
   (function() {
-    var m = ${FIND_MONACO};
+    var m = ${FIND_MONACO_FOR(sel)};
     if (!m) return { ok: false, reason: 'monaco_not_found' };
-    if (m.error) return { ok: false, reason: m.error };
+    if (m.error) return { ok: false, reason: m.error, bind: m.bind };
     try { m.editor.focus(); } catch(e) {}
     var hasFocus = false;
     try { hasFocus = typeof m.editor.hasTextFocus === 'function' ? m.editor.hasTextFocus() : false; } catch(e) {}
@@ -1194,9 +1740,10 @@ const FOCUS_VERIFY_JS = `
       var ae = document.activeElement;
       hasFocus = !!(ae && dom && dom.contains && dom.contains(ae));
     }
-    return { ok: !!(hasFocus && visible), has_focus: hasFocus, visible: visible };
+    return { ok: !!(hasFocus && visible), has_focus: hasFocus, visible: visible, editor_host: m.bind.host };
   })()
 `;
+}
 
 // Poll for the "already exists … Replace?" confirmation; cancel and report it.
 // (Static JS — the editor overlay is excluded so its source text can't false-trip.)
@@ -1322,14 +1869,14 @@ function titleMatchIdsFrom(scripts, linkedTitle) {
  * Returns { ok:false, reason } when the buffer cannot be trusted (binding
  * refused) — commit paths must refuse to save in that state.
  */
-async function captureSavePreState() {
+async function captureSavePreState(sel) {
   const buf = await evaluate(`
     (function() {
       ${CHECKSUM_JS}
-      var m = ${FIND_MONACO};
+      var m = ${FIND_MONACO_FOR(sel)};
       if (!m) return { error: 'monaco_not_found' };
       if (m.error) return { error: m.error };
-      return { fp: __tvmcpChecksum(m.editor.getValue().replace(/\\r\\n/g, '\\n')), bind_mode: m.bind.mode };
+      return { fp: __tvmcpChecksum(m.editor.getValue().replace(/\\r\\n/g, '\\n')), bind_mode: m.bind.mode, editor_host: m.bind.host };
     })()
   `).catch(e => ({ error: e.message }));
   if (!buf || buf.error) return { ok: false, reason: buf?.error || 'buffer unreadable' };
@@ -1343,6 +1890,7 @@ async function captureSavePreState() {
     ok: true,
     buffer_fp: buf.fp,
     bind_mode: buf.bind_mode,
+    editor_host: buf.editor_host,
     pre_scripts: list?.scripts || null,
     pre_list_error: list?.error,
   };
@@ -1420,28 +1968,36 @@ function saveVerifyFailureText(action, sv, saveTarget) {
   return `${action} was dispatched and reported by the UI, but the save could NOT be verified server-side: after ${sv.polls} pine-facade poll(s), no saved script holds the buffer's content (fingerprint chars:${sv.buffer_fingerprint?.chars}, sum32:${sv.buffer_fingerprint?.sum32}; candidates content-checked: ${sv.candidates_checked}${sv.error ? `; facade error: ${sv.error}` : ''}). Treat this save as NOT LANDED (phantom-save class, F-B8 2026-07-22 — the editor buffer can be bound to a detached model while the visible editor and the server slot stay stale). Recovery: verify the visible editor holds the intended source (clipboard round-trip), save via the visible "Save script" button or manually in TradingView, then confirm with pine_list_scripts that "${saveTarget ?? 'the intended script'}" bumped its version.`;
 }
 
-export async function save() {
+export async function save(opts = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
-  const state = await getEditorState().catch(() => null);
+  const state = await getEditorState(opts).catch(() => null);
+  if (state?.host_error) {
+    throw new Error(hostErrorMessage('pine_save', state.host_error, state.hosts)
+      + ' Nothing was saved. A save writes ONE linked script — it must be unambiguous which.');
+  }
+  // Ctrl+S goes wherever focus is. Pinning the focus, the fingerprint and the
+  // reported save_target to ONE host is what stops a verified target and an
+  // actuated target from diverging.
+  const sel = hostSelector(opts, state?.linked_title);
 
   // Refuse if the editor is not actually visible (hidden/collapsed panel) —
   // a Ctrl+S there would hit the chart's SAVE-LAYOUT hotkey (Fable review).
-  const pres = await getEditorPresentation().catch(() => null);
+  const pres = await getEditorPresentation(opts).catch(() => null);
   if (pres && pres.presentation === 'hidden') {
     throw new Error('pine_save refused: the Pine editor is present but HIDDEN/collapsed (presentation="hidden"). Ctrl+S in this state would save the chart LAYOUT, not the script. Expand the Pine editor and retry.');
   }
 
   // Focus Monaco AND verify focus landed in a visible editor before Ctrl+S.
-  const focus = await evaluate(FOCUS_VERIFY_JS);
+  const focus = await evaluate(focusVerifyJs(sel));
   if (!focus?.ok) {
-    throw new Error(`pine_save refused: could not confirm keyboard focus is in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}${focus?.reason ? `, reason=${focus.reason}` : ''}). Dispatching Ctrl+S without verified editor focus risks TradingView's save-LAYOUT hotkey firing instead of a script save. Open/expand the Pine editor and retry.`);
+    throw new Error(`pine_save refused: could not confirm keyboard focus is in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}${focus?.reason ? `, reason=${focus.reason}` : ''}). Dispatching Ctrl+S without verified editor focus risks TradingView's save-LAYOUT hotkey firing instead of a script save, or landing the keystroke in a different editor than the one verified. Open/expand the Pine editor and retry.`);
   }
 
   // F-B8: capture the bound-buffer fingerprint + list snapshot BEFORE the
   // save so the result can be verified against the server afterwards.
-  const pre = await captureSavePreState();
+  const pre = await captureSavePreState(sel);
   if (!pre.ok) {
     throw new Error(`pine_save refused before dispatching Ctrl+S: cannot capture a trustworthy pre-save buffer fingerprint (${pre.reason}) — the save could not be server-verified. ${bindErrorMessage('pine_save', pre.reason)}`);
   }
@@ -1471,6 +2027,7 @@ export async function save() {
     success: true,
     action,
     save_target: state?.linked_title ?? null,
+    editor_host: state?.editor_host ?? null,
     server_verified: true,
     server_verification: sv,
     audit_note: `Server-verified: "${sv.matched_script?.id ?? 'unknown id'}" now holds the buffer content (version ${sv.matched_script?.version_pre ?? '?'} → ${sv.matched_script?.version_post ?? '?'}). Still audit pine_list_scripts if other scripts share this title.`,
@@ -1527,10 +2084,10 @@ export async function getConsole() {
   return { success: true, entries: entries || [], entry_count: entries?.length || 0 };
 }
 
-async function readCompileArtifacts(studiesBeforeExpr) {
+async function readCompileArtifacts(studiesBeforeExpr, sel) {
   const errorsRaw = await evaluate(`
     (function() {
-      var m = ${FIND_MONACO};
+      var m = ${FIND_MONACO_FOR(sel)};
       if (!m) return [];
       if (m.error) return { bind_error: m.error };
       var model = m.editor.getModel();
@@ -1561,11 +2118,18 @@ const COUNT_STUDIES = `
   })()
 `;
 
-export async function smartCompile({ commit = false } = {}) {
+export async function smartCompile({ commit = false, ...opts } = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
-  const state = await getEditorState().catch(() => null);
+  const state = await getEditorState(opts).catch(() => null);
+  if (state?.host_error) {
+    return {
+      success: false, needs_native_open: false, editor_linked_title: null,
+      error: hostErrorMessage('pine_smart_compile', state.host_error, state.hosts) + ' Nothing was clicked.',
+    };
+  }
+  const sel = hostSelector(opts, state?.linked_title);
   const studiesBefore = await evaluate(COUNT_STUDIES);
 
   // F-B8: when a save is authorized, capture the pre-save state BEFORE any
@@ -1573,7 +2137,7 @@ export async function smartCompile({ commit = false } = {}) {
   // up front rather than reported on faith.
   let pre = null;
   if (commit) {
-    pre = await captureSavePreState();
+    pre = await captureSavePreState(sel);
     if (!pre.ok) {
       return {
         success: false,
@@ -1584,7 +2148,18 @@ export async function smartCompile({ commit = false } = {}) {
     }
   }
 
-  const clicked = await evaluate(compileClickJS(commit ? 'commit' : 'save_free_only'));
+  const clicked = await evaluate(compileClickJS(commit ? 'commit' : 'save_free_only', sel));
+  if (clicked?.host_error) {
+    return {
+      success: false, needs_native_open: false,
+      editor_linked_title: state?.linked_title ?? null,
+      error: clicked.host_error === 'controls_belong_to_other_host'
+        ? `pine_smart_compile refused: the only compile/save controls found (${(clicked.foreign_controls || []).join(', ')}) belong to a DIFFERENT Pine editor than the one this call targets ("${state?.linked_title ?? 'unknown'}"). Clicking them would act on the other script. Nothing was clicked.`
+        : clicked.host_error === 'save_control_not_owned_by_host'
+        ? `pine_smart_compile refused the commit: the only save controls found (${(clicked.save_actions_available || []).join(', ')}) sit OUTSIDE the ${clicked.editor_host} editor's own chrome, so which script they would save is a guess. Nothing was clicked. Save from the editor directly, or use pine_save.`
+        : hostErrorMessage('pine_smart_compile', clicked.host_error, clicked.hosts) + ' Nothing was clicked.',
+    };
+  }
 
   if (!clicked?.clicked) {
     const avail = clicked?.save_actions_available || [];
@@ -1613,12 +2188,12 @@ export async function smartCompile({ commit = false } = {}) {
       };
     }
     // commit=true, no button → Ctrl+Enter fallback, guarded by verified focus.
-    const focus = await evaluate(FOCUS_VERIFY_JS);
+    const focus = await evaluate(focusVerifyJs(sel));
     if (!focus?.ok) {
       return {
         success: false, needs_native_open: false,
         editor_linked_title: state?.linked_title ?? null,
-        error: `Refusing the Ctrl+Enter commit fallback: could not confirm focus in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}). It would risk saving the chart LAYOUT. Expand the editor and retry.`,
+        error: `Refusing the Ctrl+Enter commit fallback: could not confirm focus in a VISIBLE Pine editor (has_focus=${focus?.has_focus ?? 'null'}, visible=${focus?.visible ?? 'null'}${focus?.reason ? `, reason=${focus.reason}` : ''}). It would risk saving the chart LAYOUT, or landing the keystroke in a different editor than the one verified. Expand the editor and retry.`,
       };
     }
     const c = await getClient();
@@ -1626,7 +2201,7 @@ export async function smartCompile({ commit = false } = {}) {
     await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Enter', code: 'Enter' });
     await new Promise(r => setTimeout(r, 2500));
     const kbDlg = await guardPostSaveDialogs();
-    const kb = await readCompileArtifacts(COUNT_STUDIES);
+    const kb = await readCompileArtifacts(COUNT_STUDIES, sel);
     // F-B8: the server is the only ground truth for whether the save landed.
     const kbSv = await verifyCommittedSave(pre, state?.linked_title ?? null);
     return {
@@ -1649,7 +2224,7 @@ export async function smartCompile({ commit = false } = {}) {
   await new Promise(r => setTimeout(r, 2500));
   // Review fix: run replace/name-dialog guards after a committed_save click.
   const dlg = clicked.committed_save ? await guardPostSaveDialogs() : { saved_with_dialog: false };
-  const arts = await readCompileArtifacts(COUNT_STUDIES);
+  const arts = await readCompileArtifacts(COUNT_STUDIES, sel); // smart_compile
 
   // F-B8: a committed_save click is only believed once pine-facade confirms
   // it (live incident 2026-07-22: committed_save:true with an untouched
@@ -1663,6 +2238,8 @@ export async function smartCompile({ commit = false } = {}) {
     success: clicked.committed_save ? sv.server_verified : true,
     button_clicked: clicked.clicked,
     committed_save: clicked.committed_save,
+    editor_host: clicked.editor_host ?? state?.editor_host ?? null,
+    control_scope: clicked.control_scope,
     save_target: clicked.committed_save ? (state?.linked_title ?? null) : undefined,
     saved_with_dialog: clicked.committed_save ? dlg.saved_with_dialog : undefined,
     server_verified: clicked.committed_save ? sv.server_verified : undefined,
@@ -1688,14 +2265,31 @@ export async function smartCompile({ commit = false } = {}) {
  * When only save-class buttons are available, this refuses (with the reason)
  * rather than committing a save.
  */
-export async function addToChart() {
+export async function addToChart(opts = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
-  const state = await getEditorState().catch(() => null);
+  const state = await getEditorState(opts).catch(() => null);
+  if (state?.host_error) {
+    return {
+      success: false, needs_commit: false, needs_native_open: false,
+      editor_linked_title: null,
+      error: hostErrorMessage('pine_add_to_chart', state.host_error, state.hosts) + ' Nothing was clicked.',
+    };
+  }
+  const sel = hostSelector(opts, state?.linked_title);
   const studiesBefore = await evaluate(COUNT_STUDIES);
 
-  const clicked = await evaluate(compileClickJS('save_free_only'));
+  const clicked = await evaluate(compileClickJS('save_free_only', sel));
+  if (clicked?.host_error) {
+    return {
+      success: false, needs_commit: false, needs_native_open: false,
+      editor_linked_title: state?.linked_title ?? null,
+      error: clicked.host_error === 'controls_belong_to_other_host'
+        ? `pine_add_to_chart refused: the only add/compile controls found (${(clicked.foreign_controls || []).join(', ')}) belong to a DIFFERENT Pine editor than the one this call targets ("${state?.linked_title ?? 'unknown'}"). Nothing was clicked.`
+        : hostErrorMessage('pine_add_to_chart', clicked.host_error, clicked.hosts) + ' Nothing was clicked.',
+    };
+  }
 
   if (!clicked?.clicked) {
     const avail = clicked?.save_actions_available || [];
@@ -1716,10 +2310,12 @@ export async function addToChart() {
   }
 
   await new Promise(r => setTimeout(r, 2000));
-  const arts = await readCompileArtifacts(COUNT_STUDIES);
+  const arts = await readCompileArtifacts(COUNT_STUDIES, sel);
 
   return {
     success: true,
+    editor_host: clicked.editor_host ?? state?.editor_host ?? null,
+    control_scope: clicked.control_scope,
     button_clicked: clicked.clicked,
     committed_save: false,
     has_errors: arts.errors?.length > 0,
@@ -1818,52 +2414,84 @@ const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
 // script menu. Clicking the title's closest button — what the old code did —
 // now resolves to the CLOSE control, so the trigger is resolved explicitly and
 // the close control is refused outright.
-export const OPEN_SCRIPT_MENU_JS = `
+// HOST SCOPING (2026-08-04, review A2 CRITICAL). This is the click that drives
+// the native Open flow — the ONLY mechanism that RELINKS the save target. It
+// used to resolve its trigger from a document-wide union across every host
+// (tvmcpScriptTabButtons only recognises the DOCKED anchor, and the legacy tier
+// appended `document`), so with two editors open it deterministically clicked
+// the DOCKED caret. A caller asking to relink the OVERLAY would silently
+// relink the DOCKED editor to the requested script — and then, because step 4
+// polls the overlay and times out, report "nothing was loaded and the save
+// target is unchanged", which was FALSE. Wrong editor, wrong script, and a
+// reassuring message.
+// The trigger is now resolved strictly inside ONE selected host, with NO
+// cross-host and NO document fallback: not found in that host means refuse.
+export function openScriptMenuJs(sel) {
+  return `
     (function() {
       ${EDITOR_CHROME_JS}
+      var sel = ${JSON.stringify(sel || {})};
+      var pick = tvmcpSelectHost(sel.target || null, sel.kind || null);
+      if (pick.error) return { clicked: false, host_error: pick.error, hosts: pick.hosts,
+        reason: 'cannot relink: the editor to act on is not unambiguous (' + pick.error + ')' };
+      var host = pick.host, hosts = pick.list;
       function isCloseControl(el) {
         if (!el || !el.getAttribute) return false;
         if (el.getAttribute('data-qa-id') === 'scripteditor') return true;
         return /close pine editor/i.test(el.getAttribute('aria-label') || el.getAttribute('data-tooltip') || '');
       }
+      function usable(el) {
+        return el && tvmcpVis(el) && !tvmcpIsFake(el) && !isCloseControl(el)
+          && tvmcpNearestHost(el, hosts) === host;
+      }
       function triggerIn(scope) {
         if (!scope) return null;
         var t = scope.querySelectorAll('[data-qa-id="tab-menu-trigger"], [aria-haspopup="menu"], [class*="menuButton"] button, button[class*="menuButton"]');
-        for (var i = 0; i < t.length; i++) {
-          if (tvmcpVis(t[i]) && !tvmcpIsFake(t[i]) && !isCloseControl(t[i])) return t[i];
-        }
+        for (var i = 0; i < t.length; i++) if (usable(t[i])) return t[i];
         return null;
       }
-      // Prefer the caret inside the QA-anchored Pine Editor tab, then the
-      // active editor tab, then the legacy <h2> header's own dropdown button.
-      var trigger = null;
-      var btns = tvmcpScriptTabButtons();
-      for (var b = 0; b < btns.length && !trigger; b++) {
-        trigger = triggerIn(btns[b].closest('[class*="tab-"]') || btns[b].parentElement);
+      var trigger = null, i2;
+      // 1. This host's own title anchors. In the OVERLAY the title button IS
+      //    the menu trigger (role=button, aria-haspopup="menu"); in the DOCKED
+      //    tab bar the caret is a sibling inside the same tab.
+      var anchors = tvmcpTitleAnchors(host, hosts);
+      for (var b = 0; b < anchors.length && !trigger; b++) {
+        if (anchors[b].getAttribute('aria-haspopup') === 'menu' && usable(anchors[b])) { trigger = anchors[b]; break; }
+        trigger = triggerIn(anchors[b].closest('[class*="tab-"]') || anchors[b].parentElement);
       }
+      // 2. This host's active editor tab(s).
       if (!trigger) {
-        var tabs = tvmcpActiveEditorTabs();
+        var tabs = tvmcpActiveTabsIn(host, hosts);
         for (var k = 0; k < tabs.length && !trigger; k++) trigger = triggerIn(tabs[k]);
       }
+      // 3. This host's own legacy header button. Scoped to the host — NEVER the
+      //    document, which is what let the docked flow grab the overlay's.
       if (!trigger) {
-        var hosts = tvmcpEditorHosts(); hosts.push(document);
         var legacySel = 'h2.label-k49p41Es, h2[class*="label"], [class*="headerTitles"] h2, [data-name="pine-editor-title"]';
-        for (var h = 0; h < hosts.length && !trigger; h++) {
-          var cands = hosts[h].querySelectorAll(legacySel);
-          for (var i2 = 0; i2 < cands.length; i2++) {
-            if (!tvmcpVis(cands[i2]) || !tvmcpNorm(cands[i2].textContent)) continue;
-            var lb = cands[i2].closest('button, [role="button"]') || cands[i2];
-            if (!isCloseControl(lb)) { trigger = lb; break; }
-          }
+        var cands = host.chrome.querySelectorAll(legacySel);
+        for (i2 = 0; i2 < cands.length; i2++) {
+          if (!tvmcpVis(cands[i2]) || !tvmcpNorm(cands[i2].textContent)) continue;
+          var lb = cands[i2].closest('button, [role="button"]') || cands[i2];
+          if (usable(lb)) { trigger = lb; break; }
         }
       }
-      if (!trigger) return { clicked: false, reason: 'editor script-menu trigger not found (no tab-menu-trigger caret, no active editor tab, no legacy header button)' };
+      if (!trigger) {
+        return { clicked: false, editor_host: host.kind,
+          reason: 'editor script-menu trigger not found in the ' + host.kind + ' editor (no tab-menu-trigger caret, no active editor tab, no legacy header button). Refusing to click another editor\\'s menu.' };
+      }
       trigger.click();
-      return { clicked: true, via: trigger.getAttribute('data-qa-id') || trigger.tagName };
+      return { clicked: true, editor_host: host.kind,
+               linked_title: pick.report.linked_title,
+               via: trigger.getAttribute('data-qa-id') || trigger.tagName };
     })()
   `;
+}
 
-async function tryOpenScriptNative({ name, title }) {
+// Back-compat default: no target, no kind. One host → that host; TWO hosts →
+// refuses rather than relinking whichever editor answers first.
+export const OPEN_SCRIPT_MENU_JS = openScriptMenuJs({});
+
+async function tryOpenScriptNative({ name, title, ...opts }) {
   // Step 0: close any stale Open-script dialog from a previous attempt.
   const stale = await evaluate(`(function() { var d = document.querySelector('[data-name="open-user-script-dialog"]'); return !!(d && d.offsetParent !== null); })()`).catch(() => false);
   if (stale) {
@@ -1871,9 +2499,22 @@ async function tryOpenScriptNative({ name, title }) {
     await new Promise(r => setTimeout(r, 400));
   }
 
-  // Step 1: open the editor's script menu (see OPEN_SCRIPT_MENU_JS above).
-  const menuOpened = await evaluate(OPEN_SCRIPT_MENU_JS);
-  if (!menuOpened?.clicked) return { relinked: false, step_failed: 'open_menu', reason: menuOpened?.reason };
+  // Step 1: open the editor's script menu (see openScriptMenuJs above).
+  // Scoped to the SAME host the relink will be verified against — a
+  // document-wide trigger search relinks whichever editor answers first.
+  const menuSel = hostSelector(opts);
+  const menuOpened = await evaluate(openScriptMenuJs(menuSel));
+  if (!menuOpened?.clicked) {
+    return {
+      relinked: false, step_failed: 'open_menu', reason: menuOpened?.reason,
+      host_error: menuOpened?.host_error, hosts: menuOpened?.hosts,
+      menu_clicked: false,
+    };
+  }
+  // Once the menu is open, the flow has TOUCHED the editor. Every later failure
+  // must carry this so the caller is never told "the save target is unchanged"
+  // after a click that may have changed it.
+  const menuHost = menuOpened.editor_host ?? null;
   await new Promise(r => setTimeout(r, 500));
 
   // Step 2: prefer an exact RECENTLY-USED row; else click "Open script…".
@@ -1919,7 +2560,7 @@ async function tryOpenScriptNative({ name, title }) {
 
   if (menuAction?.action === 'none') {
     await pressEscapeKey();
-    return { relinked: false, step_failed: 'menu_items', reason: menuAction?.reason };
+    return { relinked: false, step_failed: 'menu_items', reason: menuAction?.reason, menu_clicked: true, editor_host: menuHost };
   }
 
   // Step 2b: the Open-script dialog path — search, then click the EXACT row.
@@ -1949,7 +2590,7 @@ async function tryOpenScriptNative({ name, title }) {
     }
     if (!dialogReady) {
       await pressEscapeKey();
-      return { relinked: false, step_failed: 'open_dialog_render', reason: 'Open-script dialog (data-name="open-user-script-dialog") did not render a search input' };
+      return { relinked: false, step_failed: 'open_dialog_render', reason: 'Open-script dialog (data-name="open-user-script-dialog") did not render a search input', menu_clicked: true, editor_host: menuHost };
     }
     // Focus the search box and TYPE for real (Input.insertText) — the filter
     // must run and focus must sit in the dialog for keyboard selection.
@@ -1968,7 +2609,7 @@ async function tryOpenScriptNative({ name, title }) {
     `);
     if (!focused?.ok) {
       await pressEscapeKey();
-      return { relinked: false, step_failed: 'dialog_search', reason: 'could not focus the Open-script dialog search box' };
+      return { relinked: false, step_failed: 'dialog_search', reason: 'could not focus the Open-script dialog search box', menu_clicked: true, editor_host: menuHost };
     }
     const c = await getClient();
     await c.Input.insertText({ text: name });
@@ -2008,7 +2649,7 @@ async function tryOpenScriptNative({ name, title }) {
     `);
     if (!rowScan?.found) {
       await pressEscapeKey();
-      return { relinked: false, step_failed: 'dialog_row', reason: rowScan?.reason };
+      return { relinked: false, step_failed: 'dialog_row', reason: rowScan?.reason, menu_clicked: true, editor_host: menuHost };
     }
 
     // Activation ladder: keyboard (ArrowDown+Enter) when unambiguous, else
@@ -2045,7 +2686,7 @@ async function tryOpenScriptNative({ name, title }) {
     if (!opened) {
       await pressEscapeKey();
       return {
-        relinked: false, step_failed: 'row_activation',
+        relinked: false, menu_clicked: true, editor_host: menuHost, step_failed: 'row_activation',
         reason: `neither keyboard selection nor double-click activated row "${rowScan.hit.text}" (element at click point: ${rowScan.hit.at_point ?? 'unknown'}; distinct rows visible: ${rowScan.distinct_count})`,
       };
     }
@@ -2074,7 +2715,7 @@ async function tryOpenScriptNative({ name, title }) {
   `);
   if (confirmDialog) {
     return {
-      relinked: false, step_failed: 'confirm_dialog',
+      relinked: false, menu_clicked: true, editor_host: menuHost, step_failed: 'confirm_dialog',
       reason: 'TradingView raised a save/replace confirmation during the open ('
         + confirmDialog.text + '). It was ' + (confirmDialog.cancelled ? 'cancelled' : 'NOT auto-cancelled — dismiss it manually')
         + '. Resolve the dirty buffer first (pine_neutralize_buffer), then retry.',
@@ -2083,18 +2724,26 @@ async function tryOpenScriptNative({ name, title }) {
 
   // Step 4: verify the RELINK — poll the editor header until it shows the
   // opened script (this is the whole point of the native flow).
+  // The relink is confirmed against a SPECIFIC host. Passing the opened name as
+  // the target lets the poll succeed once EITHER host links it unambiguously,
+  // and refuse while the answer is ambiguous — rather than reading whichever
+  // host answered first.
+  const verifyOpts = { ...opts, target: opts.target ?? name };
   for (let i = 0; i < 16; i++) {
     await new Promise(r => setTimeout(r, 400));
-    const st = await getEditorState().catch(() => null);
+    let st = await getEditorState(verifyOpts).catch(() => null);
+    if (st?.host_error) st = await getEditorState({ ...opts, target: title }).catch(() => null);
     const lt = norm(st?.linked_title);
     if (lt && (lt === norm(name) || lt === norm(title))) {
-      return { relinked: true, editor_linked_title: st.linked_title };
+      return { relinked: true, editor_linked_title: st.linked_title, editor_host: st.editor_host ?? menuHost ?? null, menu_clicked: true };
     }
   }
-  const finalState = await getEditorState().catch(() => null);
+  const finalState = await getEditorState(opts).catch(() => null);
   return {
-    relinked: false, step_failed: 'verify_linked_title',
-    reason: `native flow ran but the editor header shows "${finalState?.linked_title ?? 'null'}" instead of "${name}" after 6s`,
+    relinked: false, menu_clicked: true, editor_host: menuHost, step_failed: 'verify_linked_title',
+    reason: finalState?.host_error
+      ? `native flow ran but the editor state could not be resolved to one editor (${finalState.host_error}) after 6s`
+      : `native flow ran but the editor header shows "${finalState?.linked_title ?? 'null'}" instead of "${name}" after 6s`,
     editor_linked_title: finalState?.linked_title ?? null,
   };
 }
@@ -2107,22 +2756,25 @@ async function pressEscapeKey() {
   } catch { /* best effort */ }
 }
 
-export async function openScript({ name, exact = false, relink = true }) {
+export async function openScript({ name, exact = false, relink = true, ...opts }) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
   const match = await resolveSavedScript(name, exact);
 
   if (relink) {
-    const native = await tryOpenScriptNative({ name: match.name, title: match.title });
+    const native = await tryOpenScriptNative({ name: match.name, title: match.title, ...opts });
     if (native.relinked) {
       // Verify the buffer actually holds the saved source (in-page compare —
-      // only booleans cross CDP).
+      // only booleans cross CDP). Pinned to the host whose title the relink was
+      // confirmed against: a buffer compare that silently resolved the OTHER
+      // editor would "verify" a relink that never touched the bound buffer.
+      const verifySel = hostSelector(opts, native.editor_linked_title ?? match.name);
       const verify = await evaluateAsync(`
         fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include', cache: 'no-store' })
           .then(function(r) { return r.json(); })
           .then(function(data) {
-            var m = ${FIND_MONACO};
+            var m = ${FIND_MONACO_FOR(verifySel)};
             if (m && m.error) return { bind_error: m.error, saved_chars: (data.source || '').length };
             var buf = (m && m.editor) ? m.editor.getValue() : null;
             var src = data.source || '';
@@ -2152,40 +2804,65 @@ export async function openScript({ name, exact = false, relink = true }) {
       };
     }
     // No silent fallback to a buffer load: callers asked for a RELINKED open.
+    // HONESTY (review 2026-08-04, A2): once the script menu has been CLICKED the
+    // flow has touched the editor, and a later step failing does NOT prove the
+    // save target survived. Claiming "the save target is unchanged" there was a
+    // false reassurance about the one fact that decides whether the next save
+    // destroys a script. Only the pre-click failure may claim that.
+    const touched = native.menu_clicked === true;
     return {
       success: false,
       name: match.name,
       script_id: match.id,
       method: 'native_open',
       save_target_relinked: false,
+      save_target_state: touched ? 'UNKNOWN' : 'unchanged',
+      menu_clicked: !!touched,
+      editor_host: native.editor_host ?? null,
       step_failed: native.step_failed,
       editor_linked_title: native.editor_linked_title ?? null,
-      error: `Native Open flow failed at step "${native.step_failed}": ${native.reason} — nothing was loaded and the save target is unchanged. Options: retry; or pine_open(name, relink=false) to load the SOURCE into the buffer WITHOUT relinking (a save would then write the OLD linked script — verify editor_linked_title before any save).`,
+      error: touched
+        ? `Native Open flow failed at step "${native.step_failed}" AFTER opening the editor's script menu${native.editor_host ? ` in the ${native.editor_host} editor` : ''}: ${native.reason}. The save target may or may not have changed — this is NOT a no-op, and it is NOT safe to assume the old link survived. VERIFY the editor-linked title before ANY save (getEditorState, or read the editor header in TradingView), then retry.`
+        : `Native Open flow failed at step "${native.step_failed}" BEFORE anything was clicked: ${native.reason} — nothing was loaded and the save target is unchanged. Options: retry; or pine_open(name, relink=false) to load the SOURCE into the buffer WITHOUT relinking (a save would then write the OLD linked script — verify editor_linked_title before any save).`,
     };
   }
 
   // relink=false: legacy buffer-only load (save target unchanged).
+  // The host is resolved BEFORE the write and the write is pinned to it. The
+  // linked title is then reported by the SAME evaluation that wrote the bytes:
+  // previously the title was read afterwards in a separate evaluation, so
+  // `namesMatch` — the check that decides whether to emit the "a save would
+  // overwrite something else" warning — could be computed from one editor while
+  // the source landed in the other, suppressing the warning that matters most.
+  const preState = await getEditorState(opts).catch(() => null);
+  if (preState?.host_error) {
+    throw new Error(hostErrorMessage('pine_open', preState.host_error, preState.hosts) + ' Nothing was loaded.');
+  }
+  const loadSel = hostSelector(opts, preState?.linked_title);
   const loaded = await evaluateAsync(`
     fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
         var source = data.source || '';
         if (!source) return {error: 'Script source is empty'};
-        var m = ${FIND_MONACO};
+        var m = ${FIND_MONACO_FOR(loadSel)};
         if (!m) return {error: 'Monaco editor not found to inject source'};
-        if (m.error) return {error: 'Monaco instance binding refused (' + m.error + ') — not writing to an arbitrary editor instance'};
+        if (m.error) return {error: 'Monaco instance binding refused (' + m.error + ') — not writing to an arbitrary editor instance', bind: m.bind};
         m.editor.setValue(source);
-        return {success: true, lines: source.split('\\n').length};
+        return {success: true, lines: source.split('\\n').length, editor_host: m.bind.host, editor_linked_title: m.bind.host_title};
       })
       .catch(function(e) { return {error: e.message}; })
   `);
-  if (loaded?.error) throw new Error(loaded.error);
+  if (loaded?.error) {
+    throw new Error(loaded.bind
+      ? bindErrorMessage('pine_open', String(loaded.bind && loaded.error).replace(/^.*\((monaco_binding_[a-z_]+)\).*$/, '$1'), loaded.bind)
+      : loaded.error);
+  }
 
   // The editor's save target does NOT follow the loaded source (confirmed
   // live 2026-07-11): report the linked title so callers can verify it
   // before any save.
-  const state = await getEditorState().catch(() => null);
-  const linkedTitle = state?.linked_title ?? null;
+  const linkedTitle = loaded.editor_linked_title ?? null;
   const namesMatch = linkedTitle !== null
     && (norm(linkedTitle) === norm(match.name) || norm(linkedTitle) === norm(match.title));
 
@@ -2198,6 +2875,7 @@ export async function openScript({ name, exact = false, relink = true }) {
     lines: loaded.lines,
     source: 'pine_facade',
     opened: true,
+    editor_host: loaded.editor_host ?? null,
     editor_linked_title: linkedTitle,
     save_target_relinked: false,
     warning: namesMatch
@@ -2213,11 +2891,15 @@ export async function openScript({ name, exact = false, relink = true }) {
  * any tv_launch relaunch (TV session-restore RESURRECTS dirty buffers).
  * NOTE: buffer-only changes are discarded by design — that is the point.
  */
-export async function neutralizeBuffer() {
+export async function neutralizeBuffer(opts = {}) {
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
-  const state = await getEditorState();
+  const state = await getEditorState(opts);
+  if (state?.host_error) {
+    throw new Error(hostErrorMessage('pine_neutralize_buffer', state.host_error, state.hosts)
+      + ' Nothing was written. Neutralizing re-pastes ONE script\'s saved source into ONE buffer — both must be unambiguous.');
+  }
   if (!state?.linked_title) {
     // Surface WHY the title is null. An ambiguous read (two conflicting tab
     // titles) and a closed editor both yield linked_title=null, but they need
@@ -2235,6 +2917,11 @@ export async function neutralizeBuffer() {
       + '(the native Open flow relinks AND loads the saved source in one step).'
     );
   }
+  // The write below happens AFTER a network round-trip to pine-facade. The
+  // pairing proof makes that gap safe: if the selected host stops linking this
+  // exact title while the fetch is in flight, the bind refuses instead of
+  // pasting one script's source into the other editor's buffer.
+  const sel = hostSelector(opts, state.linked_title);
 
   // Resolve the LINKED title against saved scripts — EXACT matches only.
   const resolved = await evaluateAsync(`
@@ -2269,21 +2956,28 @@ export async function neutralizeBuffer() {
       .then(function(data) {
         var source = data.source || '';
         if (!source) return {error: 'Linked script source is empty — refusing to blank the buffer.'};
-        var m = ${FIND_MONACO};
+        var m = ${FIND_MONACO_FOR(sel)};
         if (!m) return {error: 'Monaco editor not found'};
-        if (m.error) return {error: 'Monaco instance binding refused (' + m.error + ') — not writing to an arbitrary editor instance'};
+        if (m.error) return {error: 'Monaco instance binding refused (' + m.error + ') — not writing to an arbitrary editor instance', bind: m.bind};
         var prev = m.editor.getValue();
         m.editor.setValue(source);
-        return { success: true, previous_buffer_chars: prev.length, buffer_chars: source.length, lines: source.split('\\n').length };
+        return { success: true, previous_buffer_chars: prev.length, buffer_chars: source.length, lines: source.split('\\n').length, editor_host: m.bind.host };
       })
       .catch(function(e) { return {error: e.message}; })
   `);
-  if (res?.error) throw new Error(res.error);
+  if (res?.error) {
+    // A drift refusal here is the pairing proof doing its job across the fetch.
+    throw new Error(res.bind && res.bind.expected !== undefined
+      ? bindErrorMessage('pine_neutralize_buffer', 'monaco_binding_host_title_drift', res.bind)
+      : res.error);
+  }
 
   let badgeCleared = false;
   for (let i = 0; i < 10; i++) {
     await new Promise(r => setTimeout(r, 300));
-    const s2 = await getEditorState().catch(() => null);
+    // Re-read the SAME host — the badge that must clear is this buffer's, not
+    // the other editor's.
+    const s2 = await getEditorState({ ...opts, editorHost: opts.editorHost ?? res.editor_host }).catch(() => null);
     // STRICT === false: only an OBSERVED clean badge proves the flag cleared.
     // `!s2.unsaved_badge` also accepted null/undefined — i.e. a state read that
     // never happened — and would report unsaved_badge_cleared:true without
@@ -2294,6 +2988,7 @@ export async function neutralizeBuffer() {
   return {
     success: true,
     linked_title: state.linked_title,
+    editor_host: res.editor_host ?? state.editor_host ?? null,
     script_id: matches[0].id,
     previous_buffer_chars: res.previous_buffer_chars,
     buffer_chars: res.buffer_chars,

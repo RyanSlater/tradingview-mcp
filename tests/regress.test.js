@@ -230,10 +230,46 @@ describe('REGRESSION — TVMCP overhaul + 72a1e38', () => {
 
     it('A: save() verifies focus + refuses hidden presentation', () => {
       const saveBody = pineSrc.slice(pineSrc.indexOf('export async function save'), pineSrc.indexOf('export async function getConsole'));
-      assert.ok(/FOCUS_VERIFY_JS/.test(saveBody), 'save uses verified focus');
+      // focusVerifyJs(sel) is the 2026-08-04 host-paired successor to the old
+      // FOCUS_VERIFY_JS constant: same guard, now pinned to one editor host.
+      assert.ok(/focusVerifyJs\(sel\)/.test(saveBody), 'save uses verified focus');
       assert.ok(/presentation === 'hidden'/.test(saveBody), 'save refuses a hidden editor');
       assert.ok(/guardPostSaveDialogs/.test(saveBody), 'save runs the post-save dialog guards');
+      // The focus target, the fingerprint and the reported save_target must all
+      // derive from the SAME host selector — the pairing invariant.
+      assert.ok(/const sel = hostSelector\(opts, state\?\.linked_title\)/.test(saveBody),
+        'save pins the host selector to the title it read');
+      assert.ok(/captureSavePreState\(sel\)/.test(saveBody), 'pre-save fingerprint is host-paired');
     });
+    it('A: the host option boundary goes through hostSelector (no inline copies)', () => {
+      // hostSelector is the ONE place that accepts both the snake_case
+      // `editor_host` the MCP tools send and the camelCase `editorHost` used
+      // internally. Inline copies reading a single spelling silently turned the
+      // parameter into a no-op twice on 2026-08-04 (review A1 + A2).
+      for (const fn of ['getEditorState', 'getEditorPresentation']) {
+        const start = pineSrc.indexOf(`export async function ${fn}(`);
+        assert.ok(start > 0, `${fn} must exist`);
+        const body = pineSrc.slice(start, start + 400);
+        assert.ok(/const sel = hostSelector\(opts\)/.test(body), `${fn} must resolve options via hostSelector`);
+        assert.ok(!/kind:\s*opts\.editorHost/.test(body), `${fn} must not inline an editorHost read`);
+      }
+      assert.ok(/opts\.editorHost \?\? opts\.editor_host/.test(pineSrc),
+        'hostSelector must accept BOTH spellings');
+    });
+
+    it('A: a caller-supplied target is validated regardless of host count', () => {
+      // The single-host short-circuit must not precede the target comparison,
+      // or a stated target is silently discarded (review 2026-08-04, A3 CRITICAL).
+      const start = pineSrc.indexOf('function tvmcpSelectHost');
+      assert.ok(start > 0, 'tvmcpSelectHost must exist');
+      const sel = pineSrc.slice(start, pineSrc.indexOf('\n  }', start + 100));
+      const shortCircuit = sel.indexOf('if (hosts.length === 1) return ok(0);');
+      const noTargetGuard = sel.indexOf('if (!target) {');
+      assert.ok(noTargetGuard > 0, 'the !target guard must exist');
+      assert.ok(shortCircuit > noTargetGuard,
+        'the single-host short-circuit must live INSIDE the !target guard, or a supplied target is silently discarded');
+    });
+
     it('A: commit-mode compile refuses dirty-no-controls (no Ctrl+Enter bypass)', () => {
       // both compile() and smartCompile() must compute dirtyNoControls outside the !commit branch
       assert.ok(/refusing even with commit=true/.test(pineSrc), 'dirty-no-controls refusal fires in commit mode');

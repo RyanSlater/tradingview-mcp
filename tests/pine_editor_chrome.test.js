@@ -21,75 +21,8 @@ import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { EDITOR_CHROME_JS, OPEN_SCRIPT_MENU_JS } from '../src/core/pine.js';
 
-// ── Minimal DOM stub ────────────────────────────────────────────────────────
-// Supports: tag, .class, [attr="v"], [attr*="v"], comma groups, and a single
-// descendant combinator — the complete set used by EDITOR_CHROME_JS.
-class El {
-  constructor(tag, { cls = '', attrs = {}, text = '', visible = true, children = [] } = {}) {
-    this.tagName = tag.toUpperCase();
-    this.className = cls;
-    this.attrs = { ...attrs, class: cls };
-    this.ownText = text;
-    this.visible = visible;
-    this.children = children;
-    this.parentElement = null;
-    this.clickCount = 0;
-    for (const c of children) c.parentElement = this;
-  }
-  click() { this.clickCount++; }
-  get offsetParent() { return this.visible ? {} : null; }
-  get textContent() {
-    return this.ownText + this.children.map((c) => c.textContent).join('');
-  }
-  getAttribute(n) { return Object.prototype.hasOwnProperty.call(this.attrs, n) ? this.attrs[n] : null; }
-  descendants() {
-    const out = [];
-    for (const c of this.children) { out.push(c); out.push(...c.descendants()); }
-    return out;
-  }
-  matchesSimple(sel) {
-    sel = sel.trim();
-    let m;
-    if ((m = sel.match(/^\[([\w-]+)\*="([^"]*)"\]$/))) {
-      const v = this.getAttribute(m[1]);
-      return typeof v === 'string' && v.includes(m[2]);
-    }
-    if ((m = sel.match(/^\[([\w-]+)="([^"]*)"\]$/))) return this.getAttribute(m[1]) === m[2];
-    if ((m = sel.match(/^\[([\w-]+)\]$/))) return this.getAttribute(m[1]) != null;
-    if ((m = sel.match(/^\.([\w-]+)$/))) return String(this.className).split(/\s+/).includes(m[1]);
-    if ((m = sel.match(/^([a-zA-Z0-9]+)$/))) return this.tagName === m[1].toUpperCase();
-    // compound like h2[class*="label"] or .monaco-editor.pine-editor-monaco
-    const parts = sel.match(/^[a-zA-Z0-9]+|\.[\w-]+|\[[^\]]+\]/g) || [];
-    return parts.length > 0 && parts.every((p) => this.matchesSimple(p));
-  }
-  matches(sel) {
-    return sel.split(',').some((group) => {
-      const steps = group.trim().split(/\s+(?![^[]*\])/);
-      if (!this.matchesSimple(steps[steps.length - 1])) return false;
-      if (steps.length === 1) return true;
-      let anc = this.parentElement;
-      while (anc) { if (anc.matchesSimple(steps[0])) return true; anc = anc.parentElement; }
-      return false;
-    });
-  }
-  querySelectorAll(sel) { return this.descendants().filter((e) => e.matches(sel)); }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  closest(sel) {
-    let n = this;
-    while (n) { if (n.matches(sel)) return n; n = n.parentElement; }
-    return null;
-  }
-}
+import { El, mountDocument } from './_dom_stub.js';
 
-function mountDocument(root) {
-  const doc = {
-    body: root,
-    querySelectorAll: (s) => root.querySelectorAll(s),
-    querySelector: (s) => root.querySelector(s),
-  };
-  globalThis.document = doc;
-  return doc;
-}
 afterEach(() => { delete globalThis.document; });
 
 const chrome = () => new Function(`${EDITOR_CHROME_JS}
@@ -376,6 +309,11 @@ describe('OPEN_SCRIPT_MENU_JS — step 1 must never click the CLOSE control', ()
     mountDocument(new El('div', { cls: 'chart-container', children: [new El('div', { cls: 'x' })] }));
     const res = openScriptMenu();
     assert.equal(res.clicked, false);
-    assert.match(res.reason, /no tab-menu-trigger caret/);
+    // Since the 2026-08-04 host layer this reports the more precise cause: with
+    // no editor at all there is no HOST to act on, which is diagnosed before
+    // any trigger search runs. The contract under test — never click, always
+    // explain — is unchanged.
+    assert.equal(res.host_error, 'no_editor_host');
+    assert.match(res.reason, /not unambiguous|no tab-menu-trigger caret/);
   });
 });
