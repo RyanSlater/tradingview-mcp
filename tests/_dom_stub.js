@@ -19,7 +19,7 @@
 class El {
   constructor(tag, {
     cls = '', attrs = {}, text = '', visible = true, children = [],
-    width, height, detached = false,
+    width, height, detached = false, rect, onEvent,
   } = {}) {
     this.tagName = tag.toUpperCase();
     this.className = cls;
@@ -37,9 +37,38 @@ class El {
     // `detached` models a node that is NOT in the document tree — document
     // .contains() returns false for it, which is how the real phantom is caught.
     this.detached = detached;
+    // Viewport geometry, for the flows that hand COORDINATES to a CDP trusted
+    // click (the legend fallback route, 2026-08-11). `rect` is {left,top,width,
+    // height}; omitted, it derives from the visibility/size model above so
+    // pre-existing fixtures keep a sane non-zero box.
+    this._rect = rect;
+    // Hover-reveal fixtures: TradingView mounts the legend row's control strip
+    // in response to pointer events, so a fixture must be able to react to them.
+    this.onEvent = onEvent;
+    this.events = [];
     for (const c of children) c.parentElement = this;
   }
   click() { this.clickCount++; }
+  // Events BUBBLE to ancestors, like the real thing. The legend's hover reveal
+  // is mounted by a handler on the ROW while the node that matched the study
+  // name can be a descendant span — a non-bubbling stub would report "controls
+  // never appeared" for a DOM that works live.
+  dispatchEvent(ev) {
+    const type = ev && ev.type;
+    let node = this;
+    while (node) {
+      node.events.push(type);
+      if (node.onEvent) node.onEvent(type, node);
+      node = node.parentElement;
+    }
+    return true;
+  }
+  getBoundingClientRect() {
+    const r = this._rect || { left: 0, top: 0, width: this.offsetWidth, height: this.offsetHeight };
+    const width = r.width ?? 0, height = r.height ?? 0;
+    const left = r.left ?? 0, top = r.top ?? 0;
+    return { x: left, y: top, left, top, width, height, right: left + width, bottom: top + height };
+  }
   get offsetParent() { return this.visible ? {} : null; }
   get offsetWidth() { return this._width !== undefined ? this._width : (this.visible ? 800 : 0); }
   get offsetHeight() { return this._height !== undefined ? this._height : (this.visible ? 200 : 0); }
