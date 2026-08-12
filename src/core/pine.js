@@ -763,10 +763,20 @@ export function hostErrorMessage(tool, code, hosts) {
     host_classification_conflict: 'an editor could not be classified as docked or overlay (it satisfies both) — refusing to guess',
     host_title_drift: 'the selected host stopped linking the expected script between reading its title and binding its buffer',
   };
-  const why = map[String(code).replace(/^monaco_binding_/, '')] || String(code);
+  const raw = String(code).replace(/^monaco_binding_/, '');
+  const why = map[raw] || String(code);
+  // F12 / A3-N4: the TWO-HOST state is the NORMAL post-fallback state. A legend
+  // Source-code relink leaves the script linked in the OVERLAY while the docked
+  // editor keeps its own separate link, so the very next bare call lands here — and
+  // the generic "close the one you are not targeting" advice is the wrong first
+  // move (closing the overlay throws away the relink that just succeeded). Name the
+  // host that the fallback actually relinked.
+  const postFallbackHint = /^(multiple_hosts_no_target|host_title_unreadable)$/.test(raw)
+    ? ' If this follows a pine_open relink that reported method="legend_source_code", the script you want is in the OVERLAY host — pass editor_host="overlay" (the docked editor keeps its own separate link and closing it is not required).'
+    : '';
   return `${tool} refused: ${why}. Open editors — ${list}. `
     + 'Resolve by closing the editor you are not targeting, or name the target explicitly '
-    + '(pass the script title, or editor_host="docked"|"overlay"). A save guard is never handed a guessed target.';
+    + `(pass the script title, or editor_host="docked"|"overlay"). A save guard is never handed a guessed target.${postFallbackHint}`;
 }
 
 /**
@@ -2696,23 +2706,10 @@ async function tryOpenScriptNative({ name, title, ...opts }) {
   // the open (clicking "Save" here could commit a dirty buffer to the OLD
   // linked script). Cancel anything that looks like one.
   await new Promise(r => setTimeout(r, 600));
-  const confirmDialog = await evaluate(`
-    (function() {
-      var ds = document.querySelectorAll('[role="dialog"], [class*="dialog"], [class*="modal"]');
-      for (var i = 0; i < ds.length; i++) {
-        if (ds[i].offsetParent === null) continue;
-        var text = ds[i].textContent || '';
-        if (/save|replace|unsaved/i.test(text) && !ds[i].querySelector('.monaco-editor')) {
-          var btns = ds[i].querySelectorAll('button');
-          for (var b = 0; b < btns.length; b++) {
-            if (/^(cancel|no)$/i.test(btns[b].textContent.trim())) { btns[b].click(); return { cancelled: true, text: text.substring(0, 150) }; }
-          }
-          return { cancelled: false, text: text.substring(0, 150) };
-        }
-      }
-      return null;
-    })()
-  `);
+  // confirmDialogScanJs, not an inline copy: the legend fallback's B5 runs the
+  // SAME guard (F7), and two copies of a selector flow is the drift class this
+  // repo has already been bitten by.
+  const confirmDialog = await evaluate(confirmDialogScanJs());
   if (confirmDialog) {
     return {
       relinked: false, menu_clicked: true, editor_host: menuHost, step_failed: 'confirm_dialog',
@@ -2761,8 +2758,26 @@ async function pressEscapeKey() {
 // element.click() does NOT populate TradingView's legend More menu, while a real
 // press/release at the control's centre does (live-measured 2026-08-11, the same
 // finding as the virtualized-row activation ladder above). `mouseMoved` first is
-// not decoration: it is what puts the pointer over the row, which is what keeps
-// the hover-revealed control strip mounted while the press lands.
+// not decoration: it is what puts the REAL pointer over the row, and CSS :hover —
+// which only a trusted move can set — is the one thing that un-gates the
+// permanently laid-out control strip while the press lands.
+// A real pointer MOVE, no buttons. Needed before hit-testing a CSS-GATED control:
+// the legend's row control strip is never mounted or unmounted (round-2 retraction
+// — see the constraint block below); it is laid out permanently and gated with
+// `pointer-events:none; opacity:0` until the row is REALLY hovered, and
+// document.elementFromPoint reports the geometry as it is RIGHT NOW — so a
+// hit-test run while the strip is still gated resolves the chart CANVAS underneath
+// instead of the button and refuses a coordinate a real hover would have made
+// clickable. Moving the real pointer first makes the hit-test observe the same
+// state the click will land in.
+// A move is not a click: it cannot activate anything.
+async function trustedMoveTo(x, y) {
+  try {
+    const c = await getClient();
+    await c.Input.dispatchMouseEvent({ type: 'mouseMoved', x, y });
+  } catch { /* best effort — the hit-test still fails closed if the strip is absent */ }
+}
+
 async function trustedClickAt(x, y) {
   const c = await getClient();
   await c.Input.dispatchMouseEvent({ type: 'mouseMoved', x, y });
@@ -2820,13 +2835,65 @@ async function requireVisibleTab() {
 }
 
 // ── FALLBACK RELINK ROUTE: the chart legend's "Source code…" action ───────────
-// (TV Desktop 3.3.0.7992. PROVENANCE, precisely: the ROUTE was driven end to end
-// by hand in the 2026-08-11 session — measurements recorded in
-// Knowledge-Base/outputs/regime-dashboard/fb13-dfii-obs/DEPLOY-RECORD.md
-// §Legend-route measurements. THIS CODE has NOT executed against the live app;
-// uncommitted code cannot reach an MCP session without a server restart. First
-// live run must be attended, single-chart, with editor_linked_title checked
-// before any save.)
+// (TV Desktop 3.3.0.7992.)
+//
+// PROVENANCE, precisely.
+//
+//  THIS ROUTE — tryOpenScriptViaLegend — WAS DRIVEN END TO END BY THIS CODE,
+//  LIVE: 2026-08-11 round 2, second pass (standalone CDP client against the
+//  running app, attended, ZERO saves). Every step of the ROUTE has live evidence,
+//  not just its first three: visibility precondition → study scan incl.
+//  SHORTTITLE resolution (getStudyById(id)._study.metaInfo → shortDescription) →
+//  wrapper/collapse probe → row match → SUSTAINED REAL HOVER → More hit-test →
+//  trusted press → menu populates → "Source code…" hit-test → trusted press →
+//  the OVERLAY host links the script.
+//
+//  SCOPE OF THAT EVIDENCE — read this before quoting it (review round 3, N-0).
+//  The standalone client called THIS FUNCTION directly, so what ran live is the
+//  ROUTE, not the TOOL. openScript's composition layer —
+//  composeRelinkOutcome, legendFailureResult and the post-open buffer
+//  verification — was NOT in the live path and has UNIT-test evidence only. The
+//  JSON below is therefore tryOpenScriptViaLegend's own return object, verbatim;
+//  the pine_open result built from it ADDS success / script_id /
+//  save_target_relinked / buffer_matches_saved / source / audit_note and does NOT
+//  carry study_match_type through (F9, fixed in this pass).
+//
+//    ROUTE-LEVEL result, verbatim:
+//    { relinked: true, method: 'legend_source_code', editor_host: 'overlay',
+//      editor_linked_title: '[L.G.C. Trades] NQ Odds Panel', study_id: 'qmCffe',
+//      study_match_type: 'exact', study_short_title: 'NQ Odds',
+//      row_match_type: 'exact', added_temporarily: false, removed_after: false,
+//      legend_expanded: false, layout_left_dirty: false, menu_clicked: true,
+//      clicks_performed: ['legend_more','source_code_item'] }
+//
+//  REPRODUCTION COUNT (review round 3, F5): 4 reproductions are RECORDED here and
+//  in CLAUDE.md; the implementer's own report says 5, counting one further run
+//  against the final code. The discrepancy is unresolved — there is no session
+//  record to adjudicate it — so the recorded, defensible count is 4, and NO
+//  reproduction in this artifact is documented as having run against the FINAL
+//  code state. Treat the live evidence as covering the route as it stood during
+//  round 2's second pass.
+//
+//  ROW DISCRIMINATION was proven, not assumed: the same call for
+//  "[L.G.C. Trades] Inside Night Flag" returned a DIFFERENT study_id (FWX7yh),
+//  shorttitle "InsideNite", and editor_linked_title for that script — so the route
+//  clicks the row it matched, not merely "a" row. Independent read-back of the
+//  editor hosts after the run confirmed overlay → "[L.G.C. Trades] NQ Odds Panel"
+//  while docked stayed on its own separate link ("JS MidnightEST"), which is the
+//  two-host invariant this layer exists to hold.
+//
+//  STILL MANUAL-ONLY: the SAVE that follows. The 2026-08-11 manual session remains
+//  the only evidence that a pine_save(editor_host='overlay') after this relink
+//  server-verifies (rev 14→15) — recorded in
+//  Knowledge-Base/outputs/regime-dashboard/fb13-dfii-obs/DEPLOY-RECORD.md
+//  §Legend-route measurements. This route never saves, so that is out of its
+//  scope, but it is the reason editor_linked_title should still be checked before
+//  any save.
+//
+//  NOT EXERCISED LIVE, in any round: the COLLAPSED-legend expand branch (the
+//  probe chart's legend was expanded throughout, and collapsing a live operator's
+//  legend to look was out of scope), the multi-pane refusal, and every non-happy
+//  failure path other than the hit-test refusals actually hit.
 //
 // WHY THIS EXISTS. tryOpenScriptNative is the ONLY documented way to relink the
 // editor's save target, and on this build its entry point is gone FROM THE
@@ -2847,29 +2914,111 @@ async function requireVisibleTab() {
 // editor_linked_title matched the requested script, and a subsequent
 // pine_save(editor_host='overlay') SERVER-verified rev 14→15 against
 // pine-facade on the real script. That is evidence for the ROUTE; the code below
-// that automates it is unexercised. This route relinks the OVERLAY host — never
-// the docked one. That is not a detail: every downstream read/write must be
-// pinned to `editor_host:'overlay'`, which is exactly what the 2026-08-04 host
-// layer above makes expressible.
+// that automates it is now live-exercised end to end (see PROVENANCE). This route
+// relinks the OVERLAY host — never the docked one. That is not a detail: every
+// downstream read/write must be pinned to `editor_host:'overlay'`, which is
+// exactly what the 2026-08-04 host layer above makes expressible.
 //
-// TWO HARD CONSTRAINTS, both measured the same night:
+// FOUR HARD CONSTRAINTS (the same four, in the same order, as CLAUDE.md's
+// "Legend-fallback relink 2026-08-11" block — review round 3, N-4: this header
+// said THREE and omitted the shorttitle constraint, so the two canonical
+// descriptions of one subject enumerated it differently):
 //   1. OS-VISIBILITY — see TAB_VISIBILITY_JS above. Checked BEFORE any click.
-//   2. REAL POINTER EVENTS — element.click() does NOT pop the More menu; a CDP
-//      trusted press/release at the control centre does (trustedClickAt). Hover
-//      REVEAL, by contrast, does work from synthetic pointerover/mouseover/
-//      mouseenter/mousemove dispatched in-page (measured: row at x60,y136,h24;
-//      revealed Hide x84 / Settings x112 / Remove x168 / More x196, all w28).
+//      (Manual session; re-confirmed by every round-2 live probe, all of which ran
+//      only while document.visibilityState === 'visible'.)
+//   2. REAL POINTER INPUT, FOR BOTH THE HOVER AND THE PRESS. element.click() does
+//      NOT pop the More menu; a CDP trusted press/release at the control centre
+//      does — settled live in round 2, on the legend's own More button.
 //
-// SELECTOR PROVENANCE (honesty note — this is what the next drift will hit).
-// Only two things here were read off the live DOM: the sources-wrapper class
-// stem (`div[class*="sourcesWrapper"]`, carrying a "closed" class token when
-// collapsed) and the row control aria-labels (Hide | Settings | Remove | More).
-// The per-ROW anchor was NOT captured, so row resolution is TIERED — specific
-// data-name/class stems first, then a text-match scan inside the wrapper — and
-// every step reports what it actually saw instead of guessing, mirroring the
-// native flow's `menu_items` honesty path.
+//      RETRACTION (round 2, second pass). The earlier claim that "hover REVEAL
+//      works from SYNTHETIC pointer events — confirmed live: the strip mounted,
+//      exposing Hide/Settings/Remove/More" was WRONG, and it is the defect that
+//      made the first automated run fail. The strip never mounts or unmounts: it
+//      is laid out permanently and gated with `pointer-events:none; opacity:0`,
+//      so a rect-based probe reports all four controls whether or not anything is
+//      hovered. That is what "the strip mounted" actually observed. Dispatched
+//      events do not set CSS :hover, so the button stayed un-gated-off and
+//      document.elementFromPoint at its centre answered the chart CANVAS —
+//      the live failure, verbatim: at_point CANVAS "Chart for CME_MINI:NQ1!,
+//      5 minutes" vs intended BUTTON aria "More".
 //
-// OBSERVED, NOT BUILT ON (documented so it is not re-discovered): the OVERLAY
+//      Only a CDP-TRUSTED Input.dispatchMouseEvent 'mouseMoved' sets :hover.
+//      Measured on the SAME button, same run: pointer off the legend →
+//      pointer-events:none / opacity:0 / h24; pointer on the row TITLE →
+//      pointer-events:auto / opacity:1 / h22. See tvmcpLegRowHoverAnchor and
+//      revealRowControls; the rect must be RE-MEASURED under the real hover
+//      because it changes.
+//   3. THE LEGEND RENDERS STUDY SHORTTITLES, NOT SCRIPT NAMES (live 2026-08-11).
+//      The row for "[L.G.C. Trades] NQ Odds Panel" reads "NQ Odds"; "… Inside
+//      Night Flag" reads "InsideNite". A name-only row matcher cannot match at
+//      all — that is how round 1's first live run failed (step_failed:
+//      'legend_row'). B1 resolves the shorttitle off the chart API and hands it
+//      to the row matcher as a co-equal wanted string; callers still pass the
+//      script NAME and exact=true stays safe. See THE ROW TEXT IS THE SHORTTITLE
+//      below for the full measurement.
+//   4. A PINE EDITOR **CAN** OCCLUDE THE LEGEND — but this is LAYOUT-DEPENDENT,
+//      not inherent, and round 2's first pass over-generalised it. What was
+//      measured then: a MAXIMISED overlay dialog at l16 t50 w2544 h1304 over a
+//      2560x1354 viewport, which does bury the legend. What was measured on the
+//      second pass, with the same app: the overlay dialog at l1282 t50 w1278
+//      h1304 — the RIGHT HALF only — with the legend fully reachable, and the
+//      route succeeding repeatedly WITH an overlay open, including immediately
+//      after its own success. So "an open overlay always occludes the legend" is
+//      FALSE. The route does not predict occlusion; the hit-test detects it, and
+//      step_failed 'legend_occluded' names the remedy when it is real.
+//
+// SELECTOR PROVENANCE — MEASURED LIVE 2026-08-11 (round-2 live iteration, CDP
+// read-only probes against the running app; TV Desktop 3.3.0.7992, hash suffix
+// `quatTGAC` on that session's build). This block is no longer reasoned; it is
+// transcribed. What was read off the live DOM:
+//
+//   wrapper : div.sourcesWrapper-<hash>, ONE per pane, inside
+//             div.legend-<hash>.chart-gui-wrapper__legend. Its rect spans the
+//             WHOLE chart width (measured w2371 h99, centre x1246 y162) — so the
+//             wrapper CENTRE IS A POINT OVER THE CHART, never a safe click.
+//   collapse: CSSOM carries `.closed-<hash>.sourcesWrapper-<hash>` and
+//             `.closed-<hash> .toggler-<hash> .counter-<hash> {display:flex}`, so
+//             the "closed" class token IS this build's collapse signal — and the
+//             thing to CLICK to expand is the toggler BUTTON (measured w29 h21 at
+//             x80 y198, aria-label "Hide indicators legend"), inside
+//             div.togglerWrapper-<hash>. Its `counter-<hash>` span holds the
+//             study COUNT ("3") and is display:none while expanded — but its text
+//             still rides in every ancestor's textContent, which is what made a
+//             bare text scan report "3" as a legend row.
+//   rows    : div.item-<hash>.study-<hash>[role="toolbar"], min-height 24, direct
+//             children of div.sources-<hash>. Each holds
+//             div.titlesWrapper-<hash> (the study SHORTTITLE — "NQ Odds",
+//             "InsideNite", "Vol"), div.buttonsWrapper-<hash>[data-name="actions"]
+//             (the control strip, width 0 until hovered) and
+//             div.valuesWrapper-<hash> (the live values — "287∅"). A HIDDEN
+//             div.item-<hash>.last-<hash> sibling carries
+//             span.collapsedSourcesCounter-<hash>.
+//   controls: BUTTON.button-<hash> with aria-labels Hide / "Show interval
+//             settings" (hidden) / Settings / Remove / More, w28, inside
+//             div.buttonsWrapper-<hash>[data-name="actions"]. They are laid out
+//             PERMANENTLY and gated by CSS (`pointer-events:none; opacity:0`)
+//             until the row is REALLY hovered — h24 gated, h22 revealed. Their x
+//             positions are layout-dependent (measured x133/161/217/245 in one
+//             window arrangement, x245 for More in another), which is why the
+//             route re-measures rather than remembering coordinates.
+//
+// THE ROW TEXT IS THE SHORTTITLE, NOT THE SCRIPT NAME. Live proof: the row for
+// "[L.G.C. Trades] NQ Odds Panel" reads "NQ Odds"; "[L.G.C. Trades] Inside Night
+// Flag" reads "InsideNite". So a name-only matcher CANNOT match, and round 1's
+// first live run failed at `legend_row` for exactly that reason. The study scan
+// (B1) therefore resolves the SHORTTITLE off the chart API
+// (getStudyById(id)._study.metaInfo → shortDescription, live-confirmed) and hands
+// it to the row matcher as a first-class wanted string alongside name/title.
+//
+// Row resolution is anchored (item-/study-/role=toolbar + titlesWrapper) rather
+// than text-scanned, and the broad text tier — kept only for a build without
+// those anchors — now discards any candidate that CONTAINS another candidate, so
+// concatenated parents ("3", "Vol287∅NQ OddsInsideNite") can never be offered as
+// rows again. Every step still reports what it actually saw instead of guessing,
+// mirroring the native flow's `menu_items` honesty path.
+//
+// VERIFIED LIVE 2026-08-11 (round 2) — kept OUT of the primary route this round on
+// purpose (no re-architecture), but no longer merely "observed": the OVERLAY
 // editor's own title-caret menu on this build carries the FULL script menu —
 // Save script / Make a copy… / Rename… / Version history… / Move script to
 // bottom / Create new (Indicator, Strategy, Library, Built-in…) / "Open script…
@@ -2904,6 +3053,20 @@ export const LEGEND_CHROME_JS = `
   // token STEM carries the meaning — and a bare substring test would read
   // "unclosed"/"disclosed"/"enclosed" as closed, the same failure class that let
   // "inactive-<hash>" register as ACTIVE (regression 2026-08-03).
+  //
+  // CONFIRMED LIVE 2026-08-11 from the CSSOM, not inferred: the running build
+  // ships ".closed-<hash>.sourcesWrapper-<hash>" and
+  // ".closed-<hash> .toggler-<hash> .counter-<hash> {display:flex}". The token is
+  // real and this stem test is the right shape for it, and on this build it is the
+  // ONLY collapse signal the route can act on. (There is no tvmcpLegVisibleRowCount
+  // — an earlier comment here pointed at a function that was never written, review
+  // round 3, F6. The row-count check lives in the ROUTE, at tryOpenScriptViaLegend
+  // step B2's noRows, and per N-1 it cannot corroborate a collapse: on a
+  // collapsed legend the degraded text tier still picks up the toggler's
+  // counter-<hash> text, so row_count is normally >= 1. B2 therefore treats
+  // zero-rows as a collapse signal ONLY when the toggler's own aria-label says
+  // "Show …", which is the direction check that keeps it from collapsing an
+  // already-expanded legend.)
   function tvmcpLegClosed(el) {
     if (!el) return false;
     var toks = String(el.className || '').split(/\\s+/);
@@ -2933,6 +3096,30 @@ export const LEGEND_CHROME_JS = `
     var vis = 0;
     for (var i = 0; i < ws.length; i++) if (tvmcpLegVis(ws[i])) vis++;
     return { total: ws.length, visible: vis };
+  }
+  // The legend's EXPAND/COLLAPSE control. Live-measured: a BUTTON.toggler-<hash>
+  // inside div.togglerWrapper-<hash>, aria-label "Hide indicators legend" (w29
+  // h21). This is the element to click to expand — the wrapper's own centre is a
+  // point over the middle of the chart (its rect spans the full chart width), so
+  // clicking that would fire a trusted click at the live chart. That is the round-1
+  // defect this function exists to remove.
+  function tvmcpLegToggler(wrapper) {
+    if (!wrapper || !wrapper.querySelectorAll) return null;
+    var cands = wrapper.querySelectorAll('[class*="toggler"], button');
+    var byClass = null, byLabel = null;
+    for (var i = 0; i < cands.length; i++) {
+      var el = cands[i];
+      if (!tvmcpLegVis(el)) continue;
+      var r = tvmcpLegRect(el);
+      if (r.w <= 0 || r.h <= 0) continue;
+      var toks = String(el.className || '').split(/\\s+/);
+      for (var t = 0; t < toks.length; t++) {
+        if (/^toggler$/i.test(toks[t].split('-')[0]) && !byClass) byClass = el;
+      }
+      var lab = tvmcpLegLower(el.getAttribute && el.getAttribute('aria-label'));
+      if (lab && /indicators legend/.test(lab) && !byLabel) byLabel = el;
+    }
+    return byClass || byLabel || null;
   }
   function tvmcpIsMoreControl(el) {
     if (!el || !el.getAttribute) return false;
@@ -2983,9 +3170,16 @@ export const LEGEND_CHROME_JS = `
     }
     return { error: 'absent' };
   }
-  // Hover reveal. Synthetic events are enough HERE (measured) — unlike the menu
-  // trigger, which needs trusted input. PointerEvent is preferred when the build
-  // exposes it; MouseEvent and a bare Event are the degradations.
+  // Synthetic pointer-event dispatch. RETAINED, but DEMOTED (round 2, second
+  // pass): it does NOT reveal the control strip and never did. Dispatched events
+  // cannot set CSS :hover, which is the only thing that un-gates the strip's
+  // pointer-events:none / opacity:0 — the real reveal is the CDP-trusted pointer
+  // move in revealRowControls. This is kept because a build that mounts the strip
+  // on a JS pointer handler would still be served by it, and because it is
+  // harmless: nothing downstream trusts it, the hit-test is the gate, and
+  // the 'hovered' field is reported so a future investigator sees what was fired.
+  // PointerEvent is preferred when the build exposes it; MouseEvent and a bare
+  // Event are the degradations.
   function tvmcpHoverRow(el) {
     var types = ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'mousemove'];
     var fired = [];
@@ -3008,23 +3202,158 @@ export const LEGEND_CHROME_JS = `
     }
     return fired;
   }
-  // Row candidates, TIERED (see the provenance note): specific anchors first,
-  // then every visible text-bearing node inside the wrapper. The second tier is
-  // deliberately over-broad — the name matcher below is what narrows it, and it
-  // refuses rather than guessing.
+  // The per-row TITLE node. Live-measured: div.titlesWrapper-<hash> holds the
+  // study SHORTTITLE alone, while the row's own textContent also swallows
+  // div.valuesWrapper-<hash> ("Vol" + "287∅" = "Vol287∅"). Matching against the
+  // title node is what lets an EXACT match work at all on a row that shows values.
+  function tvmcpLegRowTitleEl(el) {
+    if (!el || !el.querySelector) return null;
+    var sels = ['[class*="titlesWrapper"]', '[class*="titleWrapper"]', '[class*="mainTitle"]', '[class*="title"]'];
+    for (var i = 0; i < sels.length; i++) {
+      var hit = el.querySelector(sels[i]);
+      if (hit && tvmcpLegVis(hit) && tvmcpLegNorm(hit.textContent)) return hit;
+    }
+    return null;
+  }
+  // Is this control ACTUALLY actionable right now, as opposed to merely laid out?
+  // (Live-measured 2026-08-11 round 2, second pass.) tvmcpLegVis answers
+  // "does it have a box" — and for the row control strip that is ALWAYS true, so it
+  // cannot answer "is it revealed". The strip is never unmounted; it sits at
+  // opacity:0 / pointer-events:none until the row is really hovered.
+  function tvmcpLegInteractive(el) {
+    if (!el) return false;
+    try {
+      var s = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (!s) return true;
+      if (s.pointerEvents === 'none') return false;
+      if (parseFloat(s.opacity || '1') === 0) return false;
+      return true;
+    } catch (e) { return true; }
+  }
+  // ── SUSTAINED REAL HOVER: the row's hover ANCHOR ─────────────────────────────
+  //
+  // THE ROUND-2 CORRECTION, measured live 2026-08-11 (second pass). The earlier
+  // claim that "hover reveal works from SYNTHETIC pointer events" was a
+  // MISREADING and is now retracted: the control strip is never unmounted, so a
+  // rect-based probe reports Hide | Settings | Remove | More whether or not
+  // anything is hovered, which is what made synthetic dispatch look like it
+  // worked. It does not. Dispatched events do not set CSS :hover, so the button
+  // stays pointer-events:none / opacity:0 and document.elementFromPoint at its
+  // centre answers the chart CANVAS underneath — the exact live failure
+  // (step_failed 'legend_controls', at_point CANVAS "Chart for CME_MINI:NQ1!").
+  // Only a CDP-TRUSTED Input.dispatchMouseEvent 'mouseMoved' sets :hover. Proof
+  // from the same run: with the real pointer parked off the legend the More button
+  // read pointer-events:none / opacity:0; with the real pointer on the row TITLE
+  // the SAME button read pointer-events:auto / opacity:1 (and its height changed
+  // 24 → 22, so the rect must be re-measured under the real hover, not reused).
+  //
+  // THE ROW'S OWN CENTRE IS NOT A HOVER TARGET — this is the same defect class as
+  // the wrapper centre, one level down. The row div is itself pointer-events:none
+  // and its rect spans the whole chart width (measured w1089, centre x605), so a
+  // move there lands on the chart canvas and reveals nothing (measured: the :hover
+  // chain at the row centre ended chart-gui-wrapper -> CANVAS). The hoverable
+  // surface is the row's INTERACTIVE DESCENDANTS — the title cluster on the left
+  // (measured: a move to the title's centre put :hover on
+  // sources → item → noWrapWrapper → titlesWrapper → titleWrapper → title).
+  //
+  // So the anchor is chosen by HIT-TEST, never by arithmetic on the row's rect:
+  // a candidate is accepted only when document.elementFromPoint at its centre
+  // lands inside the row.
+  function tvmcpLegRowHoverAnchor(row) {
+    if (!row) return { ok: false, reason: 'the matched legend row is gone from the page', tried: [] };
+    var cands = [], i;
+    var te = tvmcpLegRowTitleEl(row);
+    if (te) cands.push(te);
+    if (row.querySelectorAll) {
+      var kids = row.querySelectorAll(
+        '[class*="titlesWrapper"], [class*="titleWrapper"], [class*="noWrapWrapper"], [class*="mainTitle"], [class*="title"]');
+      for (i = 0; i < kids.length && cands.length < 10; i++) if (cands.indexOf(kids[i]) === -1) cands.push(kids[i]);
+    }
+    var tried = [];
+    for (i = 0; i < cands.length; i++) {
+      var r = tvmcpLegRect(cands[i]);
+      if (r.w <= 0 || r.h <= 0) continue;
+      var at = null;
+      try { at = document.elementFromPoint ? document.elementFromPoint(r.x, r.y) : null; } catch (e) { at = null; }
+      tried.push({ x: r.x, y: r.y, at: at ? (at.tagName + '.' + String(at.className || '').substring(0, 40)) : null });
+      if (at && (at === row || (row.contains && row.contains(at)))) {
+        return { ok: true, x: r.x, y: r.y, anchor: tvmcpLegDescribe(cands[i]), tried: tried };
+      }
+    }
+    return { ok: false, tried: tried,
+             reason: 'no hit-testable point could be found INSIDE the matched legend row (' + cands.length
+               + ' candidate title nodes tried). The row div is pointer-events:none and its rect spans the whole chart width, so its centre is a point over the chart — there is no arithmetic fallback, and without a real hover the row\\'s control strip stays pointer-events:none/opacity:0.' };
+  }
+  // Row DESCRIPTORS, tiered. Tier 1 is the LIVE-MEASURED anchor set (2026-08-11):
+  // div.item-<hash>.study-<hash>[role="toolbar"] direct-ish children of
+  // div.sources-<hash>, plus the legacy data-name/class stems kept for builds that
+  // ship them. Tier 2 — every visible text-bearing node — survives only as the
+  // no-anchor degradation, and it now discards any candidate that CONTAINS another
+  // candidate: the concatenated parents that tier produced on the live DOM ("3"
+  // from the hidden counter span, "Vol287∅NQ OddsInsideNite" from the sources
+  // container) are exactly what a trusted click must never be aimed at.
+  //
+  // Each descriptor carries { el, title, text }: "title" is the shorttitle-bearing
+  // node's text when there is one, "text" the row's full normalized textContent.
   function tvmcpLegendRows(wrapper) {
+    var anchored = tvmcpLegAnchoredRows(wrapper);
+    if (anchored.length) return tvmcpLegDropContainers(anchored);
     if (!wrapper) return [];
     var out = [], i;
-    var specific = wrapper.querySelectorAll('[data-name="legend-source-item"], [class*="sourceItem"], [class*="sourcesItem"]');
-    for (i = 0; i < specific.length; i++) if (tvmcpLegVis(specific[i])) out.push(specific[i]);
-    if (out.length) return out;
     var all = wrapper.querySelectorAll('div, span, tr');
     for (i = 0; i < all.length; i++) {
       if (!tvmcpLegVis(all[i])) continue;
       if (!tvmcpLegNorm(all[i].textContent)) continue;
-      out.push(all[i]);
+      var te = tvmcpLegRowTitleEl(all[i]);
+      out.push({ el: all[i], title: te ? tvmcpLegNorm(te.textContent) : tvmcpLegNorm(all[i].textContent),
+                 text: tvmcpLegNorm(all[i].textContent) });
     }
-    return out;
+    return tvmcpLegDropContainers(out);
+  }
+  // TIER 1 alone, exposed separately: a count of ANCHORED study rows distinguishes
+  // "the legend is collapsed / empty" (0 anchored rows, and none to be had) from
+  // "the anchors drifted" (0 anchored rows but the degraded tier still finds text).
+  // The route reports both, so a future drift is diagnosable from one round-trip
+  // instead of being silently absorbed by the fallback tier.
+  function tvmcpLegAnchoredRows(wrapper) {
+    if (!wrapper) return [];
+    var out = [], i;
+    var anchors = wrapper.querySelectorAll(
+      '[role="toolbar"], [data-name="legend-source-item"], [class*="sourceItem"], [class*="sourcesItem"], [class*="item-"]');
+    for (i = 0; i < anchors.length; i++) {
+      var a = anchors[i];
+      if (!tvmcpLegVis(a)) continue;
+      var r = tvmcpLegRect(a);
+      if (r.w <= 0 || r.h <= 0) continue;
+      // An anchor must look like a STUDY row: either TV marks it role=toolbar /
+      // study-<hash>, or it carries a title node. This is what keeps the hidden
+      // "item- last-" collapsed-counter row and unrelated "item-<otherhash>"
+      // chrome (400 of them document-wide, live-counted) out of the row set.
+      var role = tvmcpLegLower(a.getAttribute && a.getAttribute('role'));
+      var isStudy = false, toks = String(a.className || '').split(/\\s+/);
+      for (var t = 0; t < toks.length; t++) if (/^(study|source|sourceitem|sourcesitem)$/i.test(toks[t].split('-')[0])) isStudy = true;
+      var titleEl = tvmcpLegRowTitleEl(a);
+      if (role !== 'toolbar' && !isStudy && !titleEl) continue;
+      if (!tvmcpLegNorm(a.textContent)) continue;
+      out.push({ el: a, title: titleEl ? tvmcpLegNorm(titleEl.textContent) : tvmcpLegNorm(a.textContent),
+                 text: tvmcpLegNorm(a.textContent) });
+    }
+    return tvmcpLegDropContainers(out);
+  }
+  // Deepest-node discipline applied at COLLECTION time: a candidate that contains
+  // another candidate is a container, not a row. Applied before matching so a
+  // concatenated parent can never even be scored, let alone reported as a row text.
+  function tvmcpLegDropContainers(rows) {
+    var out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var isContainer = false;
+      for (var j = 0; j < rows.length; j++) {
+        if (i === j) continue;
+        if (rows[i].el !== rows[j].el && rows[i].el.contains && rows[i].el.contains(rows[j].el)) { isContainer = true; break; }
+      }
+      if (!isContainer) out.push(rows[i]);
+    }
+    return out.length ? out : rows;
   }
   // Several matches nested inside ONE another are the same row seen at different
   // depths (the broad second tier guarantees this) — the deepest is the row.
@@ -3040,27 +3369,44 @@ export const LEGEND_CHROME_JS = `
     }
     return deepest;
   }
-  // Name matching mirrors resolveSavedScript's discipline exactly: EXACT (name
-  // or title) first; a unique substring ONLY when the caller did not demand
-  // exact. Ambiguity refuses — never "the first row that contains it".
+  // Name matching mirrors resolveSavedScript's discipline exactly: EXACT first; a
+  // unique substring ONLY when the caller did not demand exact. Ambiguity refuses
+  // — never "the first row that contains it".
+  //
+  // "names" carries every wanted string: the script NAME, its title, and — the
+  // 2026-08-11 live fix — the study SHORTTITLE, which is what the legend actually
+  // renders ("NQ Odds" for "[L.G.C. Trades] NQ Odds Panel"). All three are
+  // co-equal, and the EXACT tier runs across ALL of them (and across both the
+  // row's TITLE text and its FULL text) before any substring test — interleaving
+  // them lets a substring hit downgrade a certain match to a fuzzy one, and with
+  // both an "nq odds" and an "insidenite" row present, substring-first on a short
+  // wanted string is how the wrong row gets clicked.
   function tvmcpMatchLegendRow(rows, names, exactOnly) {
     var wanted = [], i, j;
     for (i = 0; i < names.length; i++) { var w = tvmcpLegLower(names[i]); if (w) wanted.push(w); }
     var texts = [], exact = [], subs = [];
     for (i = 0; i < rows.length; i++) {
-      var t = tvmcpLegLower(rows[i].textContent);
-      if (!t) continue;
-      if (t.length < 120 && texts.indexOf(t) === -1) texts.push(t);
-      // EVERY wanted string is tested for an EXACT hit before any substring test
-      // runs. Interleaving them lets a substring hit on the NAME short-circuit an
-      // exact hit on the TITLE, which downgrades a certain match to a fuzzy one.
+      // Descriptors {el,title,text} from tvmcpLegendRows; a bare element is still
+      // accepted so the helper stays usable against a raw node list.
+      var row = rows[i], el = row && row.el ? row.el : row;
+      if (!el) continue;
+      var full = tvmcpLegLower(row && row.text !== undefined ? row.text : el.textContent);
+      var title = tvmcpLegLower(row && row.title !== undefined ? row.title : full);
+      if (!full && !title) continue;
+      // The reported row text is the TITLE (the shorttitle the legend shows), which
+      // is the string an operator needs to see to fix a name mismatch. The full
+      // text is only reported when there is no title node.
+      var shown = title || full;
+      if (shown.length < 120 && texts.indexOf(shown) === -1) texts.push(shown);
       var isExact = false, isSub = false;
-      for (j = 0; j < wanted.length; j++) if (t === wanted[j]) { isExact = true; break; }
+      for (j = 0; j < wanted.length; j++) if (title === wanted[j] || full === wanted[j]) { isExact = true; break; }
       if (!isExact && !exactOnly) {
-        for (j = 0; j < wanted.length; j++) if (t.indexOf(wanted[j]) !== -1) { isSub = true; break; }
+        for (j = 0; j < wanted.length; j++) {
+          if (title.indexOf(wanted[j]) !== -1 || full.indexOf(wanted[j]) !== -1) { isSub = true; break; }
+        }
       }
-      if (isExact) { if (exact.indexOf(rows[i]) === -1) exact.push(rows[i]); }
-      else if (isSub) { if (subs.indexOf(rows[i]) === -1) subs.push(rows[i]); }
+      if (isExact) { if (exact.indexOf(el) === -1) exact.push(el); }
+      else if (isSub) { if (subs.indexOf(el) === -1) subs.push(el); }
     }
     var pool = exact.length ? exact : subs;
     var kind = exact.length ? 'exact' : 'substring';
@@ -3068,6 +3414,64 @@ export const LEGEND_CHROME_JS = `
     var pick = tvmcpDeepestInChain(pool);
     if (!pick) return { row: null, match_type: null, row_texts: texts, reason: 'ambiguous', candidates: pool.length };
     return { row: pick, match_type: kind, row_texts: texts };
+  }
+  // ── A3-N2: HIT-TEST a coordinate before any trusted click ────────────────────
+  // document.elementFromPoint is already the technique this file uses on the
+  // native dialog-row path ("at_point"). Every legend coordinate is now checked
+  // with it: a rect with non-zero area proves nothing about whether the point is
+  // on-screen, un-occluded, or still over the intended control — a row scrolled
+  // inside a clipped legend, or a control under an overlapping panel, keeps
+  // offsetParent !== null and a non-zero rect, and the click then lands on the live
+  // chart. The check is STRICT: the point must resolve to the intended element or
+  // one of its DESCENDANTS (an ancestor answering means the control itself is not
+  // hit-testable there).
+  function tvmcpLegDescribe(el) {
+    if (!el) return null;
+    return { tag: el.tagName || null, cls: String(el.className || '').substring(0, 90),
+             aria: (el.getAttribute && el.getAttribute('aria-label')) || null,
+             role: (el.getAttribute && el.getAttribute('role')) || null,
+             text: tvmcpLegNorm(el.textContent).substring(0, 60) };
+  }
+  // WHAT is in the way. Classifying the occluder is what turns "the hit-test
+  // failed" into an actionable remedy, and the Pine editor is the occluder worth
+  // naming: a MAXIMISED overlay dialog does cover the legend (measured live
+  // 2026-08-11: editorBaseLayoutContainer-dialog at l16 t50 w2544 h1304 over a
+  // 2560x1354 viewport), and a coordinate click there lands inside a live Monaco
+  // buffer.
+  //
+  // It is NOT a property of "an overlay is open", though — measured the same day
+  // with the dialog at l1282 t50 w1278 h1304 (right half only), the legend was
+  // fully reachable and the route succeeded repeatedly with an overlay up. So
+  // nothing here PREDICTS occlusion from host state; this classifies what the
+  // hit-test actually found underneath the point.
+  function tvmcpLegOccluder(at) {
+    var node = at;
+    while (node) {
+      var cn = String(node.className || '');
+      if (/monaco-editor|pine-editor|editorBaseLayoutContainer/.test(cn)) {
+        return { kind: 'pine_editor', cls: cn.substring(0, 90),
+                 host: /dialog/.test(cn) ? 'overlay' : (/bottom/.test(cn) ? 'docked' : null) };
+      }
+      if (node.getAttribute && tvmcpLegLower(node.getAttribute('role')) === 'dialog') {
+        return { kind: 'dialog', cls: cn.substring(0, 90), host: null };
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+  function tvmcpLegHitTest(x, y, el) {
+    if (!el) return { ok: false, reason: 'the intended control could not be re-resolved in the page at click time', at_point: null };
+    var at = null;
+    try { at = document.elementFromPoint ? document.elementFromPoint(x, y) : null; } catch (e) { at = null; }
+    if (!at) return { ok: false, reason: 'document.elementFromPoint(' + x + ',' + y + ') resolved to nothing — the coordinate is off-viewport or the point is not hit-testable', at_point: null };
+    var ok = at === el || (el.contains && el.contains(at));
+    var occ = ok ? null : tvmcpLegOccluder(at);
+    return { ok: ok, at_point: tvmcpLegDescribe(at), intended: tvmcpLegDescribe(el),
+             occluder: occ,
+             reason: ok ? null
+               : occ && occ.kind === 'pine_editor'
+                 ? 'the coordinate is COVERED BY A PINE EDITOR' + (occ.host ? ' (' + occ.host + ' host)' : '') + ' — the click would have landed inside the editor, not on the legend'
+                 : 'the coordinate resolves to a DIFFERENT element than the intended control (occluded, scrolled out of a clipped container, or re-rendered since it was measured)' };
   }
 `;
 
@@ -3113,6 +3517,25 @@ export function legendStudyScanJs({ name, title, exact = false } = {}) {
         if (isExact) hitsExact.push(studies[i]);
         else if (isSub) hitsSub.push(studies[i]);
       }
+      // SHORTTITLE resolution (live-confirmed 2026-08-11). The legend renders the
+      // study's SHORTTITLE, not its script name, so the row matcher cannot work
+      // without this. The accessor chain is chart.getStudyById(id) →
+      // ._study.metaInfo (a function on some builds, a plain object on others) →
+      // .shortDescription. Live values on the probe chart: "NQ Odds" for
+      // "[L.G.C. Trades] NQ Odds Panel", "InsideNite" for "… Inside Night Flag",
+      // "Vol" for "Volume". Every hop is guarded — a build that moves metaInfo
+      // must degrade to "no shorttitle", not throw, because the name/title tiers
+      // still work on a legend whose row text happens to be the full name.
+      function tvmcpShortTitle(id) {
+        try {
+          var st = chart.getStudyById ? chart.getStudyById(id) : null;
+          var inner = st && st._study;
+          if (!inner) return null;
+          var mi = typeof inner.metaInfo === 'function' ? inner.metaInfo() : inner.metaInfo;
+          if (!mi) return null;
+          return tvmcpLegNorm(mi.shortDescription || '') || null;
+        } catch (eS) { return null; }
+      }
       var pool = hitsExact.length ? hitsExact : hitsSub;
       var kind = hitsExact.length ? 'exact' : 'substring';
       if (pool.length > 1) {
@@ -3123,12 +3546,24 @@ export function legendStudyScanJs({ name, title, exact = false } = {}) {
       return { ok: true, present: true, api: how,
                study_id: pool[0].id || null,
                study_name: tvmcpLegNorm(pool[0].name || pool[0].title || ''),
+               // The string the LEGEND actually shows for this study (may be null
+               // on a build that moved metaInfo — the caller falls back to
+               // name/title matching and says so).
+               short_title: tvmcpShortTitle(pool[0].id),
                match_type: kind, studies_seen: seen };
     })()
   `;
 }
 
-/** In-page probe: the legend's studies wrapper + whether it is COLLAPSED. */
+/**
+ * In-page probe: the legend's studies wrapper, whether it is COLLAPSED, and the
+ * TOGGLER control that expands it.
+ *
+ * `toggler` is what the route clicks — NOT the wrapper's centre. Live-measured
+ * 2026-08-11: the wrapper's rect spans the whole chart width (w2371, centre
+ * x1246), so its centre is a point over the chart. Round 1 aimed a trusted click
+ * there.
+ */
 export function legendWrapperJs() {
   return `
     (function() {
@@ -3136,9 +3571,23 @@ export function legendWrapperJs() {
       var w = tvmcpSourcesWrapper();
       if (!w) return { wrapper_found: false };
       var counts = tvmcpSourcesWrapperCounts();
+      var tog = tvmcpLegToggler(w);
+      var rows = tvmcpLegendRows(w);
       return { wrapper_found: true, closed: tvmcpLegClosed(w), visible: tvmcpLegVis(w),
                class_name: String(w.className || '').substring(0, 160),
-               rect: tvmcpLegRect(w), row_count: tvmcpLegendRows(w).length,
+               rect: tvmcpLegRect(w), row_count: rows.length,
+               // ANCHORED rows only (the live-measured tier). 0 anchored rows with a
+               // non-zero row_count means the anchors drifted and the degraded text
+               // tier is carrying the route — worth knowing before the next drift
+               // investigation starts from scratch.
+               anchored_row_count: tvmcpLegAnchoredRows(w).length,
+               // The row texts the wrapper is showing RIGHT NOW (titles, so the
+               // shorttitles) — reported here as well as from the row scan so a
+               // collapse misdiagnosis is visible in one round-trip.
+               row_titles: rows.map(function(r) { return r.title; }).slice(0, 12),
+               toggler_found: !!tog,
+               toggler_rect: tog ? tvmcpLegRect(tog) : null,
+               toggler_label: tog && tog.getAttribute ? tog.getAttribute('aria-label') : null,
                // A3-N1: the wrapper is resolved first-visible DOCUMENT-WIDE, so the
                // caller needs the count to refuse a multi-pane layout instead of
                // driving whichever pane happened to come first in DOM order.
@@ -3154,8 +3603,11 @@ export function legendWrapperJs() {
  * a separate round-trip to measure could read a row whose controls have already
  * un-hovered.
  */
-export function legendRowScanJs({ name, title, exact = false, hover = true } = {}) {
-  const names = JSON.stringify([name, title].filter(Boolean));
+export function legendRowScanJs({ name, title, shortTitle = null, exact = false, hover = true } = {}) {
+  // shortTitle is CO-EQUAL with name/title (2026-08-11 live fix): the legend
+  // renders the study's shorttitle, so on this build it is usually the ONLY
+  // wanted string that can match a row at all.
+  const names = JSON.stringify([name, title, shortTitle].filter(Boolean));
   return `
     (function() {
       ${LEGEND_CHROME_JS}
@@ -3164,6 +3616,10 @@ export function legendRowScanJs({ name, title, exact = false, hover = true } = {
       var m = tvmcpMatchLegendRow(tvmcpLegendRows(w), ${names}, ${JSON.stringify(!!exact)});
       if (!m.row) {
         return { wrapper_found: true, row_found: false, row_texts: m.row_texts,
+                 // The strings that were looked FOR, next to the strings the legend
+                 // actually shows: without both, a shorttitle mismatch reads as "the
+                 // study is not there" (the round-1 live failure).
+                 wanted: ${names},
                  match_reason: m.reason, candidates: m.candidates || 0 };
       }
       var hovered = ${JSON.stringify(!!hover)} ? tvmcpHoverRow(m.row) : [];
@@ -3173,11 +3629,45 @@ export function legendRowScanJs({ name, title, exact = false, hover = true } = {
                   row_texts: m.row_texts, hovered: hovered,
                   row_rect: tvmcpLegRect(m.row),
                   controls_seen: tvmcpControlLabelsIn(scope) };
-      if (found.more) { out.more = tvmcpLegRect(found.more); return out; }
+      if (found.more) {
+        out.more = tvmcpLegRect(found.more);
+        // REVEALED, not merely laid out (round-2 second-pass correction). The strip
+        // always has a box; only a REAL pointer makes it clickable. Reporting this
+        // is what turns "controls_seen listed More but the click refused" into a
+        // one-look diagnosis.
+        out.more_interactive = tvmcpLegInteractive(found.more);
+        return out;
+      }
       out.more = null;
       out.more_error = found.error;
       if (found.error === 'ambiguous') out.more_candidates = found.count;
       return out;
+    })()
+  `;
+}
+
+/**
+ * In-page probe: a HIT-TESTED point inside the matched legend row that the REAL
+ * pointer can be parked on to hold the row's control strip revealed
+ * (2026-08-11 round 2, second pass — see tvmcpLegRowHoverAnchor).
+ *
+ * This exists because the two obvious coordinates are both wrong: the row's own
+ * centre is a point over the chart (the row is pointer-events:none and its rect
+ * spans the full chart width), and the More button's centre is not hit-testable
+ * UNTIL the hover has already happened. The anchor is the row's title cluster,
+ * accepted only when document.elementFromPoint lands inside the row.
+ */
+export function legendRowHoverPointJs({ name, title, shortTitle = null, exact = false } = {}) {
+  const names = JSON.stringify([name, title, shortTitle].filter(Boolean));
+  return `
+    (function() {
+      ${LEGEND_CHROME_JS}
+      var w = tvmcpSourcesWrapper();
+      if (!w) return { ok: false, reason: 'the sources wrapper is gone from the page', tried: [] };
+      var m = tvmcpMatchLegendRow(tvmcpLegendRows(w), ${names}, ${JSON.stringify(!!exact)});
+      if (!m.row) return { ok: false, tried: [],
+        reason: 'the matched legend row no longer resolves (' + (m.reason || 'unknown') + ')' };
+      return tvmcpLegRowHoverAnchor(m.row);
     })()
   `;
 }
@@ -3193,7 +3683,7 @@ export function legendMenuScanJs() {
     (function() {
       ${LEGEND_CHROME_JS}
       var containers = document.querySelectorAll('[role="menu"], [class*="menuWrap"], [class*="menuBox"], [class*="dropdown"], [class*="popup"]');
-      var seen = [], hit = null, menuOpen = false;
+      var seen = [], hit = null, menuOpen = false, hits = [];
       for (var c = 0; c < containers.length; c++) {
         if (!tvmcpLegVis(containers[c])) continue;
         // MENU-SHAPED test (review 2026-08-11, F18). The container list includes
@@ -3215,14 +3705,168 @@ export function legendMenuScanJs() {
           var iroleRaw = items[i].getAttribute ? items[i].getAttribute('role') : null;
           if (tvmcpLegLower(iroleRaw) === 'menuitem') sawMenuItem = true;
           if (seen.indexOf(t) === -1) seen.push(t);
-          if (hit) continue;
           if (!tvmcpIsSourceCodeText(t)) continue;
           var r = tvmcpLegRect(items[i]);
-          if (r.w > 0 && r.h > 0) hit = { text: t, x: r.x, y: r.y, w: r.w, h: r.h };
+          if (r.w <= 0 || r.h <= 0) continue;
+          // AMBIGUITY (review 2026-08-11, F3). Every other coordinate in this route
+          // refuses on ambiguity; the MENU ITEM is the one that opens a script, so
+          // it must too. Nested/duplicate DOM for the SAME item is not ambiguity —
+          // the item list mixes role=menuitem rows with generic item-/row- stems, so
+          // one visible row can legitimately yield two candidates in an ancestor
+          // chain. Genuinely UNRELATED matches (two menus open, or two Source-code
+          // rows) are what refuse.
+          var cand = { text: t, x: r.x, y: r.y, w: r.w, h: r.h, el: items[i] };
+          var merged = false;
+          for (var h = 0; h < hits.length; h++) {
+            var a = hits[h].el, b = items[i];
+            if (a === b || (a.contains && a.contains(b)) || (b.contains && b.contains(a))) {
+              // Keep the DEEPEST node of the chain — the same discipline the row
+              // matcher uses; it is the one whose rect is the actual row.
+              if (b.contains && b.contains(a)) { /* a is deeper — keep it */ } else { hits[h] = cand; }
+              merged = true; break;
+            }
+          }
+          if (!merged) hits.push(cand);
         }
         if (sawAnyItem && (sawMenuItem || isMenuRole)) menuOpen = true;
       }
-      return { menu_open: menuOpen, found: !!hit, item: hit, items_seen: seen.slice(0, 20) };
+      if (hits.length === 1) hit = { text: hits[0].text, x: hits[0].x, y: hits[0].y, w: hits[0].w, h: hits[0].h };
+      var out = { menu_open: menuOpen, found: !!hit, item: hit, items_seen: seen.slice(0, 20) };
+      if (hits.length > 1) {
+        out.ambiguous = true;
+        out.source_code_candidates = hits.length;
+        out.candidate_texts = hits.map(function(c) { return c.text; }).slice(0, 6);
+      }
+      return out;
+    })()
+  `;
+}
+
+/**
+ * In-page step: HIT-TEST a coordinate against the control it is meant to hit,
+ * immediately before the trusted click goes out (review 2026-08-11, A3-N2).
+ *
+ * The intended control is RE-RESOLVED in the page rather than passed as a DOM
+ * reference (only JSON crosses CDP), which makes this a freshness check as well
+ * as an occlusion check: a legend that re-rendered, scrolled or collapsed since
+ * the coordinate was measured fails here instead of sending a trusted click at a
+ * remembered point. `expect` is the control class:
+ *   'legend_toggler'   — the legend expand/collapse button
+ *   'legend_more'      — the matched row's "More" button
+ *   'menu_source_code' — the "Source code…" menu item
+ */
+export function legendHitTestJs({ x, y, expect, name, title, shortTitle = null, exact = false } = {}) {
+  const names = JSON.stringify([name, title, shortTitle].filter(Boolean));
+  return `
+    (function() {
+      ${LEGEND_CHROME_JS}
+      var expect = ${JSON.stringify(expect)};
+      var x = ${JSON.stringify(x)}, y = ${JSON.stringify(y)};
+      var el = null, resolve_error = null;
+      if (expect === 'legend_toggler' || expect === 'legend_more') {
+        var w = tvmcpSourcesWrapper();
+        if (!w) resolve_error = 'the sources wrapper is gone from the page';
+        else if (expect === 'legend_toggler') {
+          el = tvmcpLegToggler(w);
+          if (!el) resolve_error = 'the legend toggler control is gone from the page';
+        } else {
+          var m = tvmcpMatchLegendRow(tvmcpLegendRows(w), ${names}, ${JSON.stringify(!!exact)});
+          if (!m.row) resolve_error = 'the matched legend row no longer resolves (' + (m.reason || 'unknown') + ')';
+          else {
+            var found = tvmcpFindMoreNear(m.row, w);
+            if (found.more) el = found.more;
+            else resolve_error = 'the row\\'s More control no longer resolves (' + (found.error || 'unknown') + ')';
+          }
+        }
+      } else if (expect === 'menu_source_code') {
+        var containers = document.querySelectorAll('[role="menu"], [class*="menuWrap"], [class*="menuBox"], [class*="dropdown"], [class*="popup"]');
+        var cands = [];
+        for (var c = 0; c < containers.length; c++) {
+          if (!tvmcpLegVis(containers[c])) continue;
+          var items = containers[c].querySelectorAll('[role="menuitem"], [class*="item-"], [class*="row-"]');
+          for (var i = 0; i < items.length; i++) {
+            if (!tvmcpLegVis(items[i])) continue;
+            var t = tvmcpLegNorm(items[i].textContent);
+            if (!t || t.length > 80 || !tvmcpIsSourceCodeText(t)) continue;
+            var r = tvmcpLegRect(items[i]);
+            if (r.w > 0 && r.h > 0) cands.push(items[i]);
+          }
+        }
+        // Nested duplicates of ONE row collapse to the deepest; genuinely separate
+        // candidates refuse (the F3 rule, applied at click time too).
+        var pick = tvmcpDeepestInChain(cands);
+        if (cands.length === 0) resolve_error = 'no "Source code…" item is visible any more (the menu closed?)';
+        else if (!pick) resolve_error = cands.length + ' unrelated "Source code…" items are visible — ambiguous';
+        else el = pick;
+      } else {
+        resolve_error = 'unknown expect="' + expect + '"';
+      }
+      if (!el) return { ok: false, reason: resolve_error, at_point: null, expect: expect };
+      // The FRESH rect travels back so the caller can retry at a corrected
+      // coordinate rather than at the stale one — and the caller CLICKS that
+      // fresh centre, so that is the point that has to pass (review round 3, F8).
+      // Hit-testing only the measured coordinate left a gap: an occluder covering
+      // the fresh centre but not the tested point would have been clicked through.
+      // The re-test happens in THIS evaluation, so no re-render can slip between.
+      var fresh = tvmcpLegRect(el);
+      var res = tvmcpLegHitTest(x, y, el);
+      if (res.ok && fresh.w > 0 && fresh.h > 0 && (fresh.x !== x || fresh.y !== y)) {
+        res = tvmcpLegHitTest(fresh.x, fresh.y, el);
+      }
+      res.expect = expect;
+      res.rect = fresh;
+      return res;
+    })()
+  `;
+}
+
+/**
+ * In-page step: the save/replace confirmation-dialog scan, shared by the NATIVE
+ * open flow and the legend fallback (review 2026-08-11, F7).
+ *
+ * ONE copy deliberately: a forked selector flow is how the `<h2>` drift went
+ * unnoticed in scripts/pine_push.js. Clicking "Save" in this dialog would commit a
+ * dirty buffer to the OLD linked script, so anything that looks like one is
+ * cancelled and the caller fails CLOSED.
+ *
+ * `cancelled` is VERIFIED, not asserted (review round 3, A2-N4/F12): the press is
+ * followed by a RE-SCAN in the same evaluation, and `cancelled:true` means the
+ * prompt is actually gone. `cancel_clicked` reports the action taken and
+ * `still_open` the state that survived it — the distinction became caller-visible
+ * the moment legendFailureResult stopped dropping confirm_dialog_cancelled (F1).
+ */
+export function confirmDialogScanJs() {
+  return `
+    (function() {
+      // ONE selector literal, shared by the initial scan and the post-press
+      // re-scan. A second copy here would be the forked-selector drift class this
+      // module exists to avoid (and the suite locks the count at exactly one).
+      function tvmcpConfirmDialogEl() {
+        var ds = document.querySelectorAll('[role="dialog"], [class*="dialog"], [class*="modal"]');
+        for (var i = 0; i < ds.length; i++) {
+          if (ds[i].offsetParent === null) continue;
+          var t = ds[i].textContent || '';
+          if (/save|replace|unsaved/i.test(t) && !ds[i].querySelector('.monaco-editor')) return ds[i];
+        }
+        return null;
+      }
+      var d = tvmcpConfirmDialogEl();
+      if (!d) return null;
+      var text = (d.textContent || '').substring(0, 150);
+      var btns = d.querySelectorAll('button');
+      for (var b = 0; b < btns.length; b++) {
+        if (/^(cancel|no)$/i.test(btns[b].textContent.trim())) {
+          btns[b].click();
+          // The press is an ACTION, not an outcome. Re-scan and report what is
+          // TRUE: a prompt that dismisses asynchronously reads as still_open
+          // here, which is the conservative direction — the route fails closed on
+          // confirm_dialog either way, and the caller is told to check rather
+          // than reassured that a click did what it was aimed at.
+          var after = tvmcpConfirmDialogEl();
+          return { cancelled: !after, cancel_clicked: true, still_open: !!after, text: text };
+        }
+      }
+      return { cancelled: false, cancel_clicked: false, still_open: true, text: text };
     })()
   `;
 }
@@ -3330,6 +3974,25 @@ export function legendFailureResult(attempt, { name, script_id = null, match_typ
     ...(attempt?.studies_seen ? { studies_seen: attempt.studies_seen } : {}),
     ...(attempt?.study_ambiguous !== undefined ? { study_ambiguous: !!attempt.study_ambiguous } : {}),
     ...(attempt?.editor_linked_title !== undefined ? { editor_linked_title: attempt.editor_linked_title } : {}),
+    // F1 (review round 3): five MORE diagnostics that the failing STEPS set and
+    // this seam silently dropped — all five are produced by code in this delta, so
+    // the delta was manufacturing failure detail no caller could ever read.
+    // `warnings` is the non-negotiable one: it carries the A2-N4 displaced-
+    // unsaved-buffer disclosure, it is the only one of the five with no fallback
+    // in the `error` prose, and CLAUDE.md's honesty contract names it explicitly.
+    ...(attempt?.warnings?.length ? { warnings: attempt.warnings } : {}),
+    ...(attempt?.occluded_by ? { occluded_by: attempt.occluded_by } : {}),
+    ...(attempt?.confirm_dialog_text !== undefined ? { confirm_dialog_text: attempt.confirm_dialog_text } : {}),
+    ...(attempt?.confirm_dialog_cancelled !== undefined ? { confirm_dialog_cancelled: attempt.confirm_dialog_cancelled } : {}),
+    ...(attempt?.study_short_title !== undefined ? { study_short_title: attempt.study_short_title } : {}),
+    // N-2 (review round 3): the legend-shape diagnostics the wrapper probe
+    // computes (anchored_row_count / row_titles / toggler_label). Their comments
+    // in legendWrapperJs claim they are REPORTED so a collapse misdiagnosis or an
+    // anchor drift is visible in one round-trip; without these spreads the claim
+    // was false at the seam, the same way the five above were.
+    ...(attempt?.anchored_row_count !== undefined ? { anchored_row_count: attempt.anchored_row_count } : {}),
+    ...(attempt?.row_titles ? { row_titles: attempt.row_titles } : {}),
+    ...(attempt?.toggler_label !== undefined ? { toggler_label: attempt.toggler_label } : {}),
     ...(native_attempt ? { native_attempt } : {}),
     error: nativeOnlyTouch
       ? `${route} failed at step "${attempt?.step_failed}" WITHOUT clicking anything itself, but the native Open flow had ALREADY CLICKED the editor's script menu before handing off (native_attempt.step_failed="${native_attempt?.step_failed ?? 'unknown'}", menu_clicked=true): ${attempt?.reason}. The save target may or may not have changed — this is NOT a no-op. VERIFY the editor-linked title before ANY save (pine_open reports editor_linked_title; getEditorState / the editor header in TradingView also show it), then fix the reported precondition and retry.`
@@ -3356,12 +4019,28 @@ export function legendFailureResult(attempt, { name, script_id = null, match_typ
  *                          document-wide, so the pane driven need not be the
  *                          ACTIVE chart whose studies were just verified (A3-N1)
  *   legend_row           — no legend row matched the script name (texts reported)
- *   legend_controls      — the row's hover-revealed More control never appeared,
- *                          or two candidates made the coordinate ambiguous
+ *   legend_controls      — the row's CSS-gated More control never became
+ *                          measurable under a REAL hover, two candidates made the
+ *                          coordinate ambiguous, or the coordinate FAILED ITS
+ *                          HIT-TEST (A3-N2)
  *   legend_menu_render   — the More menu never rendered a "Source code…" item
- *                          (the item texts actually seen ARE reported)
+ *                          (the item texts actually seen ARE reported), or the
+ *                          item's coordinate failed its hit-test
+ *   legend_menu_ambiguous — TWO or more unrelated "Source code…" items are visible
+ *                          (F3): more than one menu is open, so which script the
+ *                          coordinate opens is genuinely ambiguous
+ *   confirm_dialog       — a save/replace confirmation appeared after the
+ *                          Source-code click (F7): cancelled, then failed closed,
+ *                          because clicking through it can commit a dirty buffer
+ *                          to the OLD linked script
  *   overlay_link_verify  — clicks landed but no overlay host links the script
  *                          → save_target_state 'UNKNOWN', never 'unchanged'
+ *
+ * Every coordinate handed to a trusted click is HIT-TESTED first (A3-N2): the
+ * control is re-resolved in the page and document.elementFromPoint at the exact
+ * coordinate must land on it or a descendant. That is both an occlusion check and
+ * a freshness check, and it is why no step in this route can fire at a remembered
+ * coordinate.
  */
 export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}) {
   // A. VISIBILITY PRECONDITION — before ANY click. See TAB_VISIBILITY_JS.
@@ -3369,6 +4048,7 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
   if (!vis.ok) return tabNotVisibleResult(vis.visibility_state);
 
   const clicks = [];
+  const warnings = [];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const fail = async (step, reason, extra = {}) => {
     // Escape dismisses stray menus THIS ROUTE popped — so it is sent only when
@@ -3384,8 +4064,62 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
       save_target_state: clicks.length ? 'UNKNOWN' : 'UNCHANGED',
       menu_clicked: clicks.indexOf('legend_more') !== -1,
       clicks_performed: clicks.slice(),
+      ...(warnings.length ? { warnings: warnings.slice() } : {}),
       ...extra,
     };
+  };
+
+  // A3-N2: no trusted click leaves this route without a HIT-TEST first. The
+  // intended control is re-resolved IN THE PAGE and document.elementFromPoint at
+  // the exact coordinate must land on it (or a descendant). A non-zero rect proves
+  // only that the element has a box — not that the box is on screen, un-occluded,
+  // or still where it was measured. Every mis-aimed trusted click in this route
+  // lands somewhere on a LIVE chart, so the check is a precondition, not a
+  // diagnostic. It returns the FRESH rect, and the caller clicks THAT.
+  const hitTested = async (expect, x, y, shortTitle) => {
+    // The pointer is DRIVEN ONTO the coordinate before it is hit-tested, so the
+    // hit-test observes the page in the exact state the click will land in
+    // (trustedMoveTo). This is load-bearing for both hover-gated coordinates:
+    //   legend_more      — the strip is pointer-events:none/opacity:0 until the
+    //                      REAL pointer is on the row (see revealRowControls; the
+    //                      pointer must already be on the row when this runs, and
+    //                      moving onto the button keeps :hover inside the row).
+    //   menu_source_code — the pointer is SUSTAINED off the More button and into
+    //                      the open menu, so the item is hovered (and the menu is
+    //                      not dismissed by a pointer that never followed it)
+    //                      before the press.
+    if (expect === 'legend_more' || expect === 'menu_source_code') {
+      await trustedMoveTo(x, y);
+      await sleep(150);
+    }
+    const hit = await evaluate(legendHitTestJs({ x, y, expect, name, title, shortTitle, exact }))
+      .catch((e) => ({ ok: false, reason: `the hit-test evaluation failed: ${e?.message ?? 'unknown'}`, at_point: null }));
+    if (!hit?.ok) return { ok: false, hit };
+    const rect = hit.rect?.w > 0 && hit.rect?.h > 0 ? hit.rect : { x, y };
+    return { ok: true, hit, x: rect.x, y: rect.y };
+  };
+  const hitFailReason = (label, hit) =>
+    `the coordinate for ${label} did not pass its hit-test, so no click was dispatched: ${hit?.reason ?? 'unknown'}`
+    + `${hit?.at_point ? ` (element at the point: ${JSON.stringify(hit.at_point)})` : ''}`
+    + `${hit?.intended ? ` (intended: ${JSON.stringify(hit.intended)})` : ''}`
+    + '. A trusted click at an unverified coordinate lands on the live chart, so this refuses.';
+  // A hit-test blocked by a PINE EDITOR is its own step, not a generic control
+  // failure — it is a specific layout state with a specific remedy. It is NOT
+  // implied by "an overlay is open": measured live 2026-08-11, a MAXIMISED overlay
+  // dialog buries the legend while a half-width one leaves it fully reachable, and
+  // the route relinks repeatedly with an overlay up. Occlusion is detected here,
+  // never predicted from host state.
+  const OCCLUSION_REMEDY =
+    ' Remedy: get the editor off the legend, then retry — close the overlay Pine editor, resize/un-maximise it, or use its own title caret → "Move script to bottom" to dock it.'
+    + ' OR skip the legend entirely: on this build the OVERLAY editor\'s title caret carries the FULL script menu including "Open script… (Ctrl+O)" (verified live 2026-08-11 — a hit-tested CDP trusted click on [data-qa-id="pine-script-title-button"] opened: Save script Ctrl+S / Make a copy… / Rename… / Version history… / Move script to bottom / Create new / Open script… Ctrl+O), so with an overlay already open the NATIVE relink flow is reachable through it: pine_open(name, editor_host="overlay").';
+  const hitFail = async (step, label, hit, extra = {}) => {
+    if (hit?.occluder?.kind === 'pine_editor') {
+      return fail('legend_occluded',
+        `the chart legend is COVERED BY A PINE EDITOR${hit.occluder.host ? ` (${hit.occluder.host} host)` : ''} — the hit-test for ${label} resolved to ${JSON.stringify(hit.at_point)} instead of the control, so NO click was dispatched (a click there would have landed inside the editor's buffer).`
+        + OCCLUSION_REMEDY,
+        { ...extra, occluded_by: hit.occluder });
+    }
+    return fail(step, hitFailReason(label, hit), extra);
   };
 
   // B1. The study must be on the ACTIVE chart — the legend only offers "Source
@@ -3428,7 +4162,9 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
   }
 
   // B2. Expand the studies wrapper if it is COLLAPSED (measured: a "closed"
-  // class token on the sourcesWrapper; a trusted click at its centre expands it).
+  // class token on the sourcesWrapper; the thing that expands it is a hit-tested
+  // trusted click on the TOGGLER BUTTON — never the wrapper's own centre, which is
+  // a point out over the chart. Round 1 aimed there; see tvmcpLegToggler).
   let wrap = await evaluate(legendWrapperJs()).catch(() => null);
   if (!wrap?.wrapper_found) {
     return fail('legend_collapsed', 'the chart legend\'s studies wrapper ([class*="sourcesWrapper"]) was not found on this chart — the legend is hidden (chart settings → Legend → Indicators) or TradingView renamed the wrapper. Nothing was clicked.');
@@ -3437,7 +4173,8 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
   // an unhittable wrapper to the row scan and misreport the outcome as
   // `legend_row` ("no row matched") when the truth is that the legend is off.
   if (wrap.visible === false) {
-    return fail('legend_collapsed', `the studies wrapper was found but is HIDDEN (offsetParent null; class "${wrap.class_name}") — the legend's indicators section is turned off (chart settings → Legend → Indicators) or the pane is not rendered. There is no hit-testable coordinate, so nothing was clicked. Turn the legend on, then retry.`);
+    return fail('legend_collapsed', `the studies wrapper was found but is HIDDEN (offsetParent null; class "${wrap.class_name}") — the legend's indicators section is turned off (chart settings → Legend → Indicators) or the pane is not rendered. There is no hit-testable coordinate, so nothing was clicked. Turn the legend on, then retry.`,
+      { anchored_row_count: wrap.anchored_row_count ?? null, row_titles: wrap.row_titles ?? [], toggler_label: wrap.toggler_label ?? null });
   }
   // A3-N1: MULTI-PANE fail-closed, BEFORE any click. tvmcpSourcesWrapper() takes
   // the first VISIBLE wrapper document-wide, and in a multi-chart layout every
@@ -3448,21 +4185,66 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
   if ((wrap.visible_wrapper_count ?? 1) > 1) {
     return fail('legend_pane_ambiguous', `${wrap.visible_wrapper_count} visible chart legends were found on the page (${wrap.wrapper_count} in the DOM) — this looks like a MULTI-CHART layout. The legend wrapper is resolved first-visible document-wide, so the pane driven here need not be the ACTIVE chart whose study presence was just verified, and a trusted click aimed into the wrong pane lands on a live chart. Refusing rather than picking a pane. Remedy: drive this from a SINGLE-chart layout or tab (the 2026-08-11 session used a dedicated scratch chart), then retry.`);
   }
-  if (wrap.closed) {
-    if (!(wrap.rect?.w > 0 && wrap.rect?.h > 0)) {
-      return fail('legend_collapsed', `the studies wrapper reports itself collapsed (class "${wrap.class_name}") but has a zero-area rect, so there is no safe coordinate to click.`);
+  // N-2: the wrapper probe computes three shape diagnostics (anchored_row_count,
+  // row_titles, toggler_label) and their comments promise they are REPORTED. They
+  // ride along with every legend-shape refusal below, which is the round-trip
+  // where a collapse misdiagnosis or an anchor drift is actually diagnosed.
+  const legendShape = () => ({
+    anchored_row_count: wrap?.anchored_row_count ?? null,
+    row_titles: wrap?.row_titles ?? [],
+    toggler_label: wrap?.toggler_label ?? null,
+  });
+  // COLLAPSE DETECTION — the class token, plus a DIRECTION-GATED row-count signal
+  // (review round 3, F2 + N-1). The token `closed-<hash>` is real on this build
+  // (CSSOM ships `.closed-<hash>.sourcesWrapper-<hash>`) and it is the signal that
+  // actually fires.
+  //
+  // The old second signal — "a wrapper showing ZERO study rows is collapsed
+  // whatever its classes say" — did not do what its comment claimed. On a
+  // COLLAPSED legend the degraded text tier still picks up the toggler's
+  // `counter-<hash>` text, so row_count is normally >= 1 and noRows is FALSE; the
+  // suite documents exactly that (the 'reports the COLLAPSED wrapper and the
+  // TOGGLER coordinate' case). So it could never corroborate a collapse, and the
+  // only state it COULD fire in was an EXPANDED legend whose rows had not
+  // resolved — where clicking the toggler COLLAPSES the legend and mutates the
+  // operator's layout in the wrong direction.
+  //
+  // It is therefore gated on DIRECTION, read off the toggler's own aria-label:
+  // TradingView labels it "Show indicators legend" while collapsed and "Hide
+  // indicators legend" while expanded (both spellings live-measured). No "show"
+  // label, no click — a control whose direction cannot be proven is not a control
+  // this route aims a trusted click at.
+  const noRows = (wrap.row_count ?? 0) === 0;
+  const togglerSaysShow = /show/i.test(String(wrap.toggler_label ?? ''));
+  if (wrap.closed || (noRows && togglerSaysShow)) {
+    // THE TOGGLER, NOT THE WRAPPER CENTRE. Live-measured: the wrapper's rect spans
+    // the whole chart width (w2371, centre x1246 y162), so its centre is a point
+    // over the CHART — round 1 aimed a trusted click there, which would have
+    // clicked the live chart rather than expanding anything. The toggler button
+    // (w29 h21, aria-label "Hide indicators legend") is the real control.
+    if (!wrap.toggler_found || !(wrap.toggler_rect?.w > 0 && wrap.toggler_rect?.h > 0)) {
+      return fail('legend_collapsed',
+        `the studies wrapper looks collapsed (class "${wrap.class_name}"; ${wrap.row_count ?? 0} rows visible) but its expand TOGGLER could not be measured`
+        + `${wrap.toggler_found ? ' (found, zero-area rect)' : ' (no toggler control found inside the wrapper)'}`
+        + '. The wrapper\'s own centre is NOT a fallback — its rect spans the whole chart width, so a click there lands on the chart. Nothing was clicked. Expand the legend manually, then retry.',
+        legendShape());
     }
-    await trustedClickAt(wrap.rect.x, wrap.rect.y);
-    clicks.push('sources_wrapper');
+    const t = await hitTested('legend_toggler', wrap.toggler_rect.x, wrap.toggler_rect.y, null);
+    if (!t.ok) return hitFail('legend_collapsed', 'the legend expand toggler', t.hit);
+    await trustedClickAt(t.x, t.y);
+    clicks.push('legend_toggler');
     await sleep(400);
     wrap = await evaluate(legendWrapperJs()).catch(() => null);
-    if (!wrap?.wrapper_found || wrap.closed) {
-      return fail('legend_collapsed', `the studies wrapper stayed collapsed after a trusted click at its centre (class now "${wrap?.class_name ?? 'unreadable'}"). Expand the legend manually, then retry.`);
+    if (!wrap?.wrapper_found || wrap.closed || (wrap.row_count ?? 0) === 0) {
+      return fail('legend_collapsed', `the studies wrapper stayed collapsed after a hit-tested trusted click on its toggler (class now "${wrap?.class_name ?? 'unreadable'}", rows now ${wrap?.row_count ?? 'unreadable'}, toggler label now ${JSON.stringify(wrap?.toggler_label ?? null)}). Expand the legend manually, then retry.`,
+        legendShape());
     }
   }
 
-  // B3. Reveal the row's controls (hover) and measure "More". One retry: the
-  // strip mounts on hover and can lose the state to an intervening re-render.
+  // B3. Reveal the row's controls (hover) and measure "More". One retry: the strip
+  // is CSS-gated on :hover — never mounted/unmounted — and an intervening
+  // re-render can drop the hover state, leaving it gated again at
+  // pointer-events:none/opacity:0.
   //
   // F19: the retry must not DESTROY the first scan's diagnostics. Overwriting
   // `row` unconditionally meant a second scan that lost the row (a re-render
@@ -3470,32 +4252,115 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
   // ("no row matched") with an empty row_texts list — the misdiagnosis lands in
   // the operator's remedy, not just the label. A scan is kept only when it found
   // the row, or when there is nothing to keep yet.
+  //
+  // SHORTTITLE (live fix 2026-08-11): the legend renders the study's shorttitle,
+  // so `shortTitle` from B1 is passed as a co-equal wanted string. Without it the
+  // row scan cannot match on this build at all — the first live run of round 1's
+  // code failed here, looking for "[L.G.C. Trades] NQ Odds Panel" against a row
+  // that reads "NQ Odds".
+  const shortTitle = study.short_title ?? null;
   let row = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const next = await evaluate(legendRowScanJs({ name, title, exact })).catch(() => null);
+    const next = await evaluate(legendRowScanJs({ name, title, shortTitle, exact })).catch(() => null);
     if (next?.row_found || !row) row = next;
     if (row?.more) break;
     await sleep(300);
   }
   if (!row?.row_found) {
     return fail('legend_row',
-      `no legend row matched "${name}"${row?.match_reason === 'ambiguous' ? ' unambiguously (' + row.candidates + ' unrelated candidates — refusing to aim a trusted click at one of them)' : ''}. Row texts seen: ${JSON.stringify((row?.row_texts || []).slice(0, 12))}.`,
-      { row_texts: row?.row_texts ?? [] });
+      `no legend row matched "${name}"${row?.match_reason === 'ambiguous' ? ' unambiguously (' + row.candidates + ' unrelated candidates — refusing to aim a trusted click at one of them)' : ''}.`
+      + ` Row texts seen: ${JSON.stringify((row?.row_texts || []).slice(0, 12))}.`
+      + ` Strings looked for: ${JSON.stringify(row?.wanted ?? [name, title, shortTitle].filter(Boolean))}.`
+      + (shortTitle
+        ? ` (The legend shows study SHORTTITLES; this study's is ${JSON.stringify(shortTitle)}.)`
+        : ' (This study\'s SHORTTITLE could not be read from the chart API — the legend shows shorttitles, not script names, so a name-only match can legitimately miss. TradingViewApi may have moved metaInfo on this build.)'),
+      { row_texts: row?.row_texts ?? [], study_short_title: shortTitle, ...legendShape() });
   }
   if (!row.more) {
     return fail('legend_controls',
       row.more_error === 'ambiguous'
         ? `${row.more_candidates} "More" controls resolved around the matched legend row — refusing to aim a trusted click at one of two studies' menus. Controls seen: ${JSON.stringify(row.controls_seen || [])}.`
-        : `the legend row's hover-revealed control strip never exposed a "More" control with a non-zero rect after two hover attempts (expected aria-labels Hide | Settings | Remove | More). Controls seen: ${JSON.stringify(row.controls_seen || [])}. Hover events fired: ${JSON.stringify(row.hovered || [])}.`,
+        : `the legend row's control strip never exposed a "More" control with a non-zero rect (expected aria-labels Hide | Settings | Remove | More). Controls seen: ${JSON.stringify(row.controls_seen || [])}. Note the strip is normally laid out even when un-hovered, so an ABSENT rect here means the row markup itself is not what this build ships — not merely that nothing was hovered.`,
       { row_texts: row.row_texts ?? [], controls_seen: row.controls_seen ?? [] });
   }
+
+  // A2-N4: PRE-CLICK OVERLAY STATE, captured before B4's first click and BEFORE
+  // any of it can be lost. "Source code…" REPLACES the overlay editor's content,
+  // so an unsaved draft sitting in an already-open overlay is about to be
+  // overwritten. This route never saves and TradingView itself prompts on unsaved
+  // work, so this does NOT block — it DISCLOSES, in the result, honestly. A failed
+  // read is reported as a failed read, not as "clean".
+  const hostsBefore = await listEditorHosts().catch(() => null);
+  const overlayBefore = Array.isArray(hostsBefore)
+    ? hostsBefore.find((h) => h?.editor_host === 'overlay') ?? null
+    : null;
+  if (overlayBefore?.unsaved_badge === true) {
+    warnings.push(
+      'an OVERLAY Pine editor was ALREADY OPEN with an UNSAVED buffer'
+      + `${overlayBefore.linked_title ? ` (linked to ${JSON.stringify(overlayBefore.linked_title)})` : ''}`
+      + ' when this route ran. "Source code…" REPLACES the overlay\'s content, so that unsaved draft is gone unless TradingView prompted and you kept it. This route never saves anything; it is disclosing what it displaced.');
+  } else if (overlayBefore && overlayBefore.unsaved_badge !== true && overlayBefore.unsaved_badge !== false) {
+    // A2-N1 (review round 3): `unsaved_badge: null` is a DOCUMENTED real state —
+    // the badge moved outside the .monaco-editor subtree on TV 3.3.0 and the
+    // reader fails CLOSED to null rather than guessing "clean". Warning only on
+    // `=== true` meant an overlay whose dirty state could not be read produced NO
+    // warning at all, which is the "a failed read is reported as a failed read,
+    // not as 'clean'" promise three lines above being broken by its own code.
+    warnings.push(
+      'an OVERLAY Pine editor was ALREADY OPEN'
+      + `${overlayBefore.linked_title ? ` (linked to ${JSON.stringify(overlayBefore.linked_title)})` : ''}`
+      + ' and its UNSAVED-buffer state could NOT be read (unsaved_badge='
+      + `${JSON.stringify(overlayBefore.unsaved_badge ?? null)}) — UNKNOWN, not "clean". "Source code…" REPLACES the overlay's content, so if that buffer held an unsaved draft it is gone unless TradingView prompted and you kept it. This route never saves anything; it is disclosing what it may have displaced.`);
+  } else if (hostsBefore === null) {
+    warnings.push('the pre-click editor-host state could not be read, so whether an overlay editor held an unsaved buffer that "Source code…" replaced is UNKNOWN (not "clean").');
+  }
+
+  // B3b. SUSTAINED REAL HOVER — the step that makes the More button clickable at
+  // all (live-proven 2026-08-11, round 2 second pass). The row's control strip is
+  // permanently laid out at `pointer-events:none; opacity:0` and is un-gated ONLY
+  // by CSS :hover, which synthetic dispatched events cannot set. So before any
+  // coordinate is trusted:
+  //   1. park the REAL pointer on a hit-tested anchor INSIDE the row (its title
+  //      cluster — NOT the row's centre, which is a point over the chart),
+  //   2. RE-MEASURE the More button under that hover (its rect changes: height
+  //      24 → 22 when revealed, so the un-hovered measurement is stale),
+  //   3. only then move onto the button, hit-test, and press.
+  // Steps 2–3 are why this returns a fresh row scan rather than just moving the
+  // pointer, and why the scan runs with hover:false — the real pointer is now
+  // doing the work and the synthetic dispatch has nothing to add.
+  const revealRowControls = async () => {
+    const anchor = await evaluate(legendRowHoverPointJs({ name, title, shortTitle, exact }))
+      .catch((e) => ({ ok: false, reason: `the hover-anchor probe failed: ${e?.message ?? 'unknown'}`, tried: [] }));
+    if (!anchor?.ok) return { ok: false, anchor };
+    await trustedMoveTo(anchor.x, anchor.y);
+    await sleep(260);
+    const fresh = await evaluate(legendRowScanJs({ name, title, shortTitle, exact, hover: false }))
+      .catch(() => null);
+    return { ok: !!fresh?.more, anchor, row: fresh };
+  };
 
   // B4. Open the More menu with a TRUSTED click and poll ~2s for "Source code…".
   // element.click() does NOT populate this menu (measured) — the trusted press
   // is the whole mechanism. One full hover+click retry before failing.
   let menu = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    await trustedClickAt(row.more.x, row.more.y);
+    const rev = await revealRowControls();
+    if (!rev.ok) {
+      return fail('legend_controls',
+        rev.anchor?.ok
+          ? `the legend row's control strip could not be re-measured while the REAL pointer was held on the row (anchor ${JSON.stringify({ x: rev.anchor.x, y: rev.anchor.y })}). Controls seen previously: ${JSON.stringify(row.controls_seen || [])}.`
+          : `no hit-tested hover anchor could be found inside the matched legend row, so the REAL pointer could not be parked on it: ${rev.anchor?.reason ?? 'unknown'}.`
+            + ' This matters because the row\'s control strip is pointer-events:none/opacity:0 until the row is REALLY hovered — synthetic pointer events do not set CSS :hover, and a click aimed at an un-revealed "More" lands on the chart canvas underneath.'
+            + `${rev.anchor?.tried?.length ? ` Points tried: ${JSON.stringify(rev.anchor.tried.slice(0, 6))}.` : ''}`,
+        { row_texts: row.row_texts ?? [], controls_seen: row.controls_seen ?? [] });
+    }
+    // The FRESH, really-hovered measurement supersedes the un-hovered one.
+    row = rev.row;
+    // A3-N2: hit-test the More coordinate immediately before the press.
+    const h = await hitTested('legend_more', row.more.x, row.more.y, shortTitle);
+    if (!h.ok) return hitFail('legend_controls', 'the row\'s "More" control', h.hit,
+      { row_texts: row.row_texts ?? [], controls_seen: row.controls_seen ?? [] });
+    await trustedClickAt(h.x, h.y);
     clicks.push('legend_more');
     for (let i = 0; i < 10; i++) {
       await sleep(200);
@@ -3506,7 +4371,7 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
     if (attempt === 0) {
       await pressEscapeKey();
       await sleep(300);
-      const again = await evaluate(legendRowScanJs({ name, title, exact })).catch(() => null);
+      const again = await evaluate(legendRowScanJs({ name, title, shortTitle, exact })).catch(() => null);
       // F10: if the rescan cannot re-measure "More", the pre-Escape coordinate is
       // STALE — the Escape (and whatever the first click did) may have re-rendered
       // or scrolled the legend, and re-firing a trusted click at a remembered
@@ -3527,6 +4392,16 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
       row = again;
     }
   }
+  // F3: AMBIGUITY is its own refusal, distinct from "the item never rendered".
+  // Two unrelated visible "Source code…" items mean two menus are open (or the
+  // build renders one per pane) and there is no way to know which script the
+  // coordinate belongs to. Every other coordinate in this route refuses on
+  // ambiguity; the item that actually opens a script must too.
+  if (menu?.ambiguous) {
+    return fail('legend_menu_ambiguous',
+      `${menu.source_code_candidates} unrelated "Source code…" items are visible at once (${JSON.stringify(menu.candidate_texts ?? [])}) — more than one menu is open, so which script the coordinate would open is genuinely ambiguous. Refusing to click one of them. Remedy: press Escape / click empty chart space to close stray menus, then retry. Items seen: ${JSON.stringify(menu.items_seen ?? [])}.`,
+      { menu_items_seen: menu.items_seen ?? [] });
+  }
   if (!menu?.found) {
     return fail('legend_menu_render',
       `the legend More menu did not render a "Source code…" item within ~2s across two attempts. Items present: ${(menu?.items_seen || []).length ? JSON.stringify(menu.items_seen) : '(none — the menu never populated, which on this build also happens when the tab is not OS-visible)'}.`,
@@ -3535,8 +4410,40 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
 
   // B5. Click "Source code…" and verify the OVERLAY host links the script.
   // From here on the save target is UNKNOWN on failure, never "unchanged".
-  await trustedClickAt(menu.item.x, menu.item.y);
+  //
+  // A3-N2: the menu item gets the same hit-test as every other coordinate — and
+  // here it doubles as the F3 ambiguity check AT CLICK TIME (the re-resolution
+  // refuses if a second Source-code item appeared between the scan and the press).
+  const hm = await hitTested('menu_source_code', menu.item.x, menu.item.y, shortTitle);
+  if (!hm.ok) {
+    return hitFail('legend_menu_render', 'the "Source code…" menu item', hm.hit,
+      { menu_items_seen: menu.items_seen ?? [] });
+  }
+  await trustedClickAt(hm.x, hm.y);
   clicks.push('source_code_item');
+
+  // F7: the native flow's confirm_dialog guard, ported here. Clicking "Save" in a
+  // save/replace confirmation would commit a DIRTY buffer to the OLD linked
+  // script — the exact historical overwrite class — so anything dialog-shaped is
+  // cancelled and this fails CLOSED rather than polling on through it. The scan
+  // is the SHARED confirmDialogScanJs, not a second copy.
+  await sleep(600);
+  const confirmDialog = await evaluate(confirmDialogScanJs()).catch(() => null);
+  if (confirmDialog) {
+    return fail('confirm_dialog',
+      `TradingView raised a save/replace confirmation after the "Source code…" click (${confirmDialog.text}). It was `
+      + (confirmDialog.cancelled
+        ? 'CANCELLED (Cancel pressed, and a re-scan confirmed the prompt is gone)'
+        : confirmDialog.cancel_clicked
+          ? 'NOT confirmed dismissed — Cancel was pressed but the prompt was STILL UP on the re-scan an instant later (it may dismiss asynchronously); check it and dismiss it manually if it is still there'
+          : 'NOT auto-cancelled (no Cancel/No button was found) — dismiss it manually')
+      + '. Clicking through it could have committed a dirty buffer to the OLD linked script, so this route stops here. Resolve the dirty buffer first (pine_neutralize_buffer, or save it deliberately with the correct editor_host), then retry.',
+      {
+        confirm_dialog_text: confirmDialog.text,
+        confirm_dialog_cancelled: confirmDialog.cancelled === true,
+        confirm_dialog_cancel_clicked: confirmDialog.cancel_clicked === true,
+      });
+  }
   // Verification asks for the OVERLAY host by KIND only — deliberately not with
   // a target: while the editor mounts, the overlay's title is briefly something
   // else, and a target-scoped selection would refuse (host_kind_target_mismatch)
@@ -3553,6 +4460,10 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
         editor_linked_title: st.linked_title,
         study_id: study.study_id ?? null,
         study_match_type: study.match_type ?? null,
+        // The string the legend actually matched on (usually the SHORTTITLE) —
+        // caller-visible because it is what a name mismatch will be diagnosed with.
+        study_short_title: shortTitle,
+        row_match_type: row.match_type ?? null,
         // Auto-add was not attempted (see B1), so nothing was ADDED and nothing
         // had to be removed.
         added_temporarily: false,
@@ -3562,11 +4473,15 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
         // the wrapper's collapse state into the layout was NOT verified. So the
         // flag is DERIVED from what was actually clicked instead of asserted
         // false on the auto-add argument alone, and legend_expanded says which
-        // click it was.
-        legend_expanded: clicks.indexOf('sources_wrapper') !== -1,
-        layout_left_dirty: clicks.indexOf('sources_wrapper') !== -1,
+        // click it was. (The click token is 'legend_toggler' since 2026-08-11:
+        // the wrapper centre is a point over the chart and is never clicked.)
+        legend_expanded: clicks.indexOf('legend_toggler') !== -1,
+        layout_left_dirty: clicks.indexOf('legend_toggler') !== -1,
         menu_clicked: true,
         clicks_performed: clicks.slice(),
+        // A2-N4: what this route displaced, if anything (an already-open overlay
+        // with an unsaved buffer whose content "Source code…" replaced).
+        ...(warnings.length ? { warnings: warnings.slice() } : {}),
       };
     }
   }
@@ -3576,6 +4491,150 @@ export async function tryOpenScriptViaLegend({ name, title, exact = false } = {}
       ? `"Source code…" was clicked but no OVERLAY editor could be resolved (${finalState.host_error}) within 8s`
       : `"Source code…" was clicked but the overlay editor header shows "${finalState?.linked_title ?? 'null'}" instead of "${name}" after 8s`,
     { editor_host: 'overlay', editor_linked_title: finalState?.linked_title ?? null });
+}
+
+/**
+ * The RELINK COMPOSITION SEAM — pure, and exported so it is testable (review
+ * 2026-08-11, F17).
+ *
+ * This is the layer where three separate defects lived, none of which any
+ * step-level test could see, because nothing exercised the composition at all:
+ *   F1 (CRITICAL) — the native attempt's `menu_clicked` must RIDE ALONG into the
+ *     legend failure shape, or a legend step that failed before its own first
+ *     click reports save_target_state:'UNCHANGED' after the native flow had
+ *     already clicked the editor's script menu.
+ *   A2-N3 — success must be no less honest than failure (menu_clicked,
+ *     clicks_performed, and `source` derived from the route that actually ran).
+ *   A3-N3 — layout flags DERIVED from the clicks performed, never asserted.
+ *
+ * Everything async stays in openScript; this takes the two attempt outcomes, the
+ * fallback decision, the resolved script and the (already-performed) buffer
+ * verification, and returns the caller-facing object.
+ */
+export function composeRelinkOutcome({ native = null, legend = null, decision = { fallback: false }, match, verify = null }) {
+  // `attempt` is whichever flow's outcome the caller is being told about; the
+  // native attempt's failure detail always rides along under native_attempt so a
+  // fallback success never hides that the primary route is dead.
+  const attempt = legend ?? native;
+  // N-3 (review round 3): this seam is exported PUBLIC API (src/core/index.js
+  // re-exports pine.*) and its JSDoc invites external callers, so a legally-shaped
+  // call — `{ legend, match }`, no native attempt — must not die on a TypeError
+  // three lines in. `native` now defaults, the ride-along is guarded, and the one
+  // genuinely unusable call (no attempt at all) says so.
+  if (!attempt) {
+    throw new TypeError('composeRelinkOutcome needs at least one attempt outcome: pass `native`, `legend`, or both');
+  }
+  // F1: do NOT prune menu_clicked here. legendFailureResult reads it.
+  const nativeAttempt = legend && native
+    ? { step_failed: native.step_failed, reason: native.reason ?? null, menu_clicked: native.menu_clicked === true }
+    : null;
+  const isLegend = attempt.method === 'legend_source_code';
+  // A3-N3: 'legend_toggler' is the click token since the 2026-08-11 live
+  // measurement — the wrapper centre is a point over the chart and is never
+  // clicked, so the old wrapper-centre click token can no longer appear.
+  const expanded = (attempt.clicks_performed || []).includes('legend_toggler');
+
+  if (attempt.relinked) {
+    const routeName = isLegend
+      ? 'Legend Source-code relink (native Open flow is dead on TV Desktop 3.3.0.7992)'
+      : 'Native Open flow';
+    return {
+      success: true,
+      name: match.name,
+      script_id: match.id,
+      match_type: match.match_type,
+      method: attempt.method ?? 'native_open',
+      opened: true,
+      save_target_relinked: true,
+      editor_linked_title: attempt.editor_linked_title,
+      editor_host: attempt.editor_host ?? null,
+      ...(nativeAttempt ? { native_attempt: nativeAttempt } : {}),
+      // A2-N3: success must be no less honest than failure. The failure shape
+      // reports menu_clicked + clicks_performed; the success shape used to drop
+      // both, so no caller could see that trusted clicks were dispatched into
+      // the live chart legend on the way to this success.
+      menu_clicked: attempt.menu_clicked === true,
+      clicks_performed: attempt.clicks_performed ?? [],
+      // A2-N4: what the route DISPLACED (an already-open overlay whose unsaved
+      // buffer "Source code…" replaced), disclosed rather than blocked on.
+      ...(attempt.warnings?.length ? { warnings: attempt.warnings } : {}),
+      ...(isLegend
+        ? {
+          study_id: attempt.study_id ?? null,
+          // F9 (review round 3): the ROUTE resolves study_match_type and the
+          // route-level result carries it; this seam dropped it, so the shape
+          // CLAUDE.md documents from the live run and the shape a caller of
+          // pine_open actually receives disagreed on one field.
+          study_match_type: attempt.study_match_type ?? null,
+          // The legend matches on the study SHORTTITLE (live 2026-08-11), so the
+          // string it matched is caller-visible.
+          study_short_title: attempt.study_short_title ?? null,
+          row_match_type: attempt.row_match_type ?? null,
+          added_temporarily: attempt.added_temporarily ?? false,
+          removed_after: attempt.removed_after ?? false,
+          // A3-N3: derived from what was actually clicked, not asserted false.
+          // Expanding a collapsed legend is a click into the layout and TV's
+          // persistence of the wrapper's collapse state was never verified.
+          legend_expanded: expanded,
+          layout_left_dirty: expanded,
+        }
+        : {}),
+      lines: verify?.lines ?? null,
+      // M2: on Monaco binding ambiguity the readback cannot be trusted — report
+      // buffer_matches_saved as null (unknown), NOT a clean false, and surface why.
+      buffer_matches_saved: verify?.bind_error ? null : (verify?.buffer_matches_saved ?? null),
+      ...(verify?.bind_error ? { buffer_verify_bind_error: verify.bind_error } : {}),
+      // A2-N3: derived from the route that actually ran. Hard-coding 'native_ui'
+      // on a legend-route success contradicted `method` in the same object.
+      source: isLegend ? 'legend_source_code_ui' : 'native_ui',
+      audit_note: verify?.bind_error
+        ? `${routeName} relinked the save target; a save now writes THIS script. NOTE: the post-open buffer readback could not bind a single Monaco instance (${verify.bind_error}) — buffer_matches_saved is UNKNOWN, not confirmed. Verify the visible editor before relying on it.`
+        : `${routeName} relinked the save target${attempt.editor_host ? ` in the ${attempt.editor_host} editor` : ''}; a save now writes THIS script`
+          + (isLegend ? ' — pass editor_host="overlay" (or target) on the follow-up save/compile so it acts on THAT editor, not the docked one' : '')
+          + '. Still audit pine_list_scripts after any save.',
+    };
+  }
+
+  // The legend fallback carries its own caller-facing failure shape (and its
+  // own honesty rule for save_target_state) — see legendFailureResult.
+  if (legend) {
+    return legendFailureResult(legend, {
+      name: match.name, script_id: match.id, match_type: match.match_type,
+      native_attempt: nativeAttempt,
+    });
+  }
+  // No silent fallback to a buffer load: callers asked for a RELINKED open.
+  // HONESTY (review 2026-08-04, A2): once the script menu has been CLICKED the
+  // flow has touched the editor, and a later step failing does NOT prove the
+  // save target survived. Claiming "the save target is unchanged" there was a
+  // false reassurance about the one fact that decides whether the next save
+  // destroys a script. Only the pre-click failure may claim that.
+  const touched = native.menu_clicked === true;
+  return {
+    success: false,
+    name: match.name,
+    script_id: match.id,
+    method: 'native_open',
+    save_target_relinked: false,
+    // CASING (review 2026-08-11, F6): 'UNCHANGED', not the pre-existing
+    // lowercase 'unchanged'. The legend route emits the upper-case token, and one
+    // tool must not report the same fact in two spellings — a caller string-
+    // comparing save_target_state would silently miss one of them.
+    save_target_state: touched ? 'UNKNOWN' : 'UNCHANGED',
+    menu_clicked: !!touched,
+    editor_host: native.editor_host ?? null,
+    step_failed: native.step_failed,
+    editor_linked_title: native.editor_linked_title ?? null,
+    // The dead-menu signature WITH the fallback declined is worth naming: the
+    // caller sees the 3.3.0.7992 failure and needs to know the fallback exists
+    // and why it did not run (today: an explicit editor_host='docked' pin).
+    ...(native.step_failed === 'menu_items' && decision.fallback === false
+      ? { fallback_skipped: decision.skip_reason }
+      : {}),
+    error: touched
+      ? `Native Open flow failed at step "${native.step_failed}" AFTER opening the editor's script menu${native.editor_host ? ` in the ${native.editor_host} editor` : ''}: ${native.reason}. The save target may or may not have changed — this is NOT a no-op, and it is NOT safe to assume the old link survived. VERIFY the editor-linked title before ANY save (getEditorState, or read the editor header in TradingView), then retry.`
+      : `Native Open flow failed at step "${native.step_failed}" BEFORE anything was clicked: ${native.reason} — nothing was loaded and the save target is unchanged. Options: retry; or pine_open(name, relink=false) to load the SOURCE into the buffer WITHOUT relinking (a save would then write the OLD linked script — verify editor_linked_title before any save).`,
+  };
 }
 
 export async function openScript({ name, exact = false, relink = true, ...opts }) {
@@ -3620,19 +4679,12 @@ export async function openScript({ name, exact = false, relink = true, ...opts }
     const legend = decision.fallback
       ? await tryOpenScriptViaLegend({ name: match.name, title: match.title, exact })
       : null;
-    // `attempt` is whichever flow's outcome the caller is being told about; the
-    // native attempt's failure detail always rides along under native_attempt so
-    // a fallback success never hides that the primary route is dead.
+    // `attempt` is whichever flow's outcome the caller is being told about.
     const attempt = legend ?? native;
-    // menu_clicked RIDES ALONG (review 2026-08-11, F1 CRITICAL). The native flow
-    // sets it true on the dead-menu signature — it clicked the docked editor's
-    // script menu to discover the menu is dead — and dropping it here is what let
-    // a legend step that failed before its OWN first click report
-    // save_target_state:'UNCHANGED' after the editor had already been touched.
-    // legendFailureResult reads this field; do not prune it.
-    const nativeAttempt = legend
-      ? { step_failed: native.step_failed, reason: native.reason ?? null, menu_clicked: native.menu_clicked === true }
-      : null;
+    // The BUFFER VERIFICATION is the only async part of composing the answer, so
+    // it happens here and the composed shape comes from the pure
+    // composeRelinkOutcome (review 2026-08-11, F17 — the seam is now testable).
+    let verify = null;
     if (attempt.relinked) {
       // Verify the buffer actually holds the saved source (in-page compare —
       // only booleans cross CDP). Pinned to the host whose title the relink was
@@ -3646,7 +4698,7 @@ export async function openScript({ name, exact = false, relink = true, ...opts }
         ? { ...opts, editorHost: 'overlay', target: attempt.editor_linked_title ?? match.name }
         : opts;
       const verifySel = hostSelector(verifyOpts, attempt.editor_linked_title ?? match.name);
-      const verify = await evaluateAsync(`
+      verify = await evaluateAsync(`
         fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include', cache: 'no-store' })
           .then(function(r) { return r.json(); })
           .then(function(data) {
@@ -3654,98 +4706,19 @@ export async function openScript({ name, exact = false, relink = true, ...opts }
             if (m && m.error) return { bind_error: m.error, saved_chars: (data.source || '').length };
             var buf = (m && m.editor) ? m.editor.getValue() : null;
             var src = data.source || '';
+            // ESCAPING (regression caught 2026-08-11 round 2, pre-delivery): this is a
+            // TEMPLATE LITERAL, so the backslashes must survive into the EMITTED page
+            // source. Written as \r\n / \n they become a real CR/LF here, and the page
+            // then parses "/<CR><LF>/g" — an unterminated regex literal, a SyntaxError
+            // that kills the whole buffer verification (empirically confirmed with
+            // new Function()). They must stay double-escaped.
             function lf(s) { return (s || '').replace(/\\r\\n/g, '\\n'); }
             return { buffer_matches_saved: buf !== null && lf(buf) === lf(src), buffer_chars: buf === null ? null : buf.length, saved_chars: src.length, lines: buf === null ? null : buf.split('\\n').length };
           })
           .catch(function(e) { return { error: e.message }; })
       `);
-      const routeName = attempt.method === 'legend_source_code'
-        ? 'Legend Source-code relink (native Open flow is dead on TV Desktop 3.3.0.7992)'
-        : 'Native Open flow';
-      return {
-        success: true,
-        name: match.name,
-        script_id: match.id,
-        match_type: match.match_type,
-        method: attempt.method ?? 'native_open',
-        opened: true,
-        save_target_relinked: true,
-        editor_linked_title: attempt.editor_linked_title,
-        editor_host: attempt.editor_host ?? null,
-        ...(nativeAttempt ? { native_attempt: nativeAttempt } : {}),
-        // A2-N3: success must be no less honest than failure. The failure shape
-        // reports menu_clicked + clicks_performed; the success shape used to drop
-        // both, so no caller could see that trusted clicks were dispatched into
-        // the live chart legend on the way to this success.
-        menu_clicked: attempt.menu_clicked === true,
-        clicks_performed: attempt.clicks_performed ?? [],
-        ...(attempt.method === 'legend_source_code'
-          ? {
-            study_id: attempt.study_id ?? null,
-            added_temporarily: attempt.added_temporarily ?? false,
-            removed_after: attempt.removed_after ?? false,
-            // A3-N3: derived from what was actually clicked, not asserted false.
-            // Expanding a collapsed legend is a click into the layout and TV's
-            // persistence of the wrapper's collapse state was never verified.
-            legend_expanded: (attempt.clicks_performed || []).includes('sources_wrapper'),
-            layout_left_dirty: (attempt.clicks_performed || []).includes('sources_wrapper'),
-          }
-          : {}),
-        lines: verify?.lines ?? null,
-        // M2: on Monaco binding ambiguity the readback cannot be trusted — report
-        // buffer_matches_saved as null (unknown), NOT a clean false, and surface why.
-        buffer_matches_saved: verify?.bind_error ? null : (verify?.buffer_matches_saved ?? null),
-        ...(verify?.bind_error ? { buffer_verify_bind_error: verify.bind_error } : {}),
-        // A2-N3: derived from the route that actually ran. Hard-coding 'native_ui'
-        // on a legend-route success contradicted `method` in the same object.
-        source: attempt.method === 'legend_source_code' ? 'legend_source_code_ui' : 'native_ui',
-        audit_note: verify?.bind_error
-          ? `${routeName} relinked the save target; a save now writes THIS script. NOTE: the post-open buffer readback could not bind a single Monaco instance (${verify.bind_error}) — buffer_matches_saved is UNKNOWN, not confirmed. Verify the visible editor before relying on it.`
-          : `${routeName} relinked the save target${attempt.editor_host ? ` in the ${attempt.editor_host} editor` : ''}; a save now writes THIS script`
-            + (attempt.method === 'legend_source_code' ? ' — pass editor_host="overlay" (or target) on the follow-up save/compile so it acts on THAT editor, not the docked one' : '')
-            + '. Still audit pine_list_scripts after any save.',
-      };
     }
-    // The legend fallback carries its own caller-facing failure shape (and its
-    // own honesty rule for save_target_state) — see legendFailureResult.
-    if (legend) {
-      return legendFailureResult(legend, {
-        name: match.name, script_id: match.id, match_type: match.match_type,
-        native_attempt: nativeAttempt,
-      });
-    }
-    // No silent fallback to a buffer load: callers asked for a RELINKED open.
-    // HONESTY (review 2026-08-04, A2): once the script menu has been CLICKED the
-    // flow has touched the editor, and a later step failing does NOT prove the
-    // save target survived. Claiming "the save target is unchanged" there was a
-    // false reassurance about the one fact that decides whether the next save
-    // destroys a script. Only the pre-click failure may claim that.
-    const touched = native.menu_clicked === true;
-    return {
-      success: false,
-      name: match.name,
-      script_id: match.id,
-      method: 'native_open',
-      save_target_relinked: false,
-      // CASING (review 2026-08-11, F6): 'UNCHANGED', not the pre-existing
-      // lowercase 'unchanged'. The legend route emits the upper-case token, and one
-      // tool must not report the same fact in two spellings — a caller string-
-      // comparing save_target_state would silently miss one of them.
-      save_target_state: touched ? 'UNKNOWN' : 'UNCHANGED',
-      menu_clicked: !!touched,
-      editor_host: native.editor_host ?? null,
-      step_failed: native.step_failed,
-      editor_linked_title: native.editor_linked_title ?? null,
-      // The dead-menu signature WITH the fallback declined is worth naming: the
-      // caller sees the 3.3.0.7992 failure and needs to know the fallback exists
-      // and why it did not run (today: an explicit editor_host='docked' pin).
-      ...(native.step_failed === 'menu_items' && decision.fallback === false
-        ? { fallback_skipped: decision.skip_reason }
-        : {}),
-      error: touched
-        ? `Native Open flow failed at step "${native.step_failed}" AFTER opening the editor's script menu${native.editor_host ? ` in the ${native.editor_host} editor` : ''}: ${native.reason}. The save target may or may not have changed — this is NOT a no-op, and it is NOT safe to assume the old link survived. VERIFY the editor-linked title before ANY save (getEditorState, or read the editor header in TradingView), then retry.`
-        : `Native Open flow failed at step "${native.step_failed}" BEFORE anything was clicked: ${native.reason} — nothing was loaded and the save target is unchanged. Options: retry; or pine_open(name, relink=false) to load the SOURCE into the buffer WITHOUT relinking (a save would then write the OLD linked script — verify editor_linked_title before any save).`,
-    };
+    return composeRelinkOutcome({ native, legend, decision, match, verify });
   }
 
   // relink=false: legacy buffer-only load (save target unchanged).

@@ -19,7 +19,7 @@
 class El {
   constructor(tag, {
     cls = '', attrs = {}, text = '', visible = true, children = [],
-    width, height, detached = false, rect, onEvent,
+    width, height, detached = false, rect, onEvent, style = {},
   } = {}) {
     this.tagName = tag.toUpperCase();
     this.className = cls;
@@ -46,6 +46,13 @@ class El {
     // in response to pointer events, so a fixture must be able to react to them.
     this.onEvent = onEvent;
     this.events = [];
+    // COMPUTED STYLE (2026-08-11 round 2, live-measured). "Has a box" and "is
+    // actionable" are different questions, and the legend control strip is the
+    // case that proves it: TradingView lays the strip out permanently and gates it
+    // with `pointer-events:none; opacity:0` until the row is REALLY hovered. A stub
+    // with no style model cannot express that state at all, so it silently agreed
+    // with a fixture that believed the strip was hover-MOUNTED.
+    this.style = { ...style };
     for (const c of children) c.parentElement = this;
   }
   click() { this.clickCount++; }
@@ -69,7 +76,17 @@ class El {
     const left = r.left ?? 0, top = r.top ?? 0;
     return { x: left, y: top, left, top, width, height, right: left + width, bottom: top + height };
   }
-  get offsetParent() { return this.visible ? {} : null; }
+  // offsetParent is null for a node whose ANCESTOR is hidden, not just for a node
+  // marked hidden itself — that is how the real DOM behaves, and the difference is
+  // load-bearing: a collapsed legend hides the rows CONTAINER, and a stub that
+  // reported its descendants as visible manufactured phantom legend rows that the
+  // live DOM does not have (2026-08-11).
+  get offsetParent() {
+    if (!this.visible) return null;
+    let p = this.parentElement;
+    while (p) { if (!p.visible) return null; p = p.parentElement; }
+    return {};
+  }
   get offsetWidth() { return this._width !== undefined ? this._width : (this.visible ? 800 : 0); }
   get offsetHeight() { return this._height !== undefined ? this._height : (this.visible ? 200 : 0); }
   get textContent() {
@@ -122,9 +139,55 @@ class El {
   }
 }
 
-function mountDocument(root, { detachedNodes = [] } = {}) {
+// document.elementFromPoint, for the flows that HIT-TEST a coordinate before
+// dispatching a trusted click (review 2026-08-11, A3-N2). Semantics that matter:
+// the TOPMOST element wins, so later siblings and deeper descendants beat earlier
+// / shallower ones — that is how an overlay dialog covering the chart legend is
+// caught. `occludes` lets a fixture model a covering layer explicitly.
+function elementFromPointIn(root, x, y, occluders = []) {
+  const hit = (el) => {
+    if (!el.visible) return false;
+    // pointer-events:none is SKIPPED by elementFromPoint — the point falls through
+    // to whatever is behind. This is the exact DOM semantic the 2026-08-11 legend
+    // defect turns on: the row's control strip keeps a non-zero rect while
+    // un-hovered but is pointer-events:none, so the coordinate resolves to the
+    // chart canvas underneath and a trusted click there hits the CHART.
+    // Only the node's OWN declaration is consulted (no inheritance) — fixtures
+    // state it per node, and TradingView's own markup re-enables it on children.
+    if (el.style && el.style.pointerEvents === 'none') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  };
+  // Descendants are NOT required to sit inside their parent's box — TradingView's
+  // legend control strip is absolutely positioned and overflows a zero-width
+  // wrapper (live-measured: buttonsWrapper w0 at x119, buttons w28 out to x259).
+  // So every visible node is tested, and the DEEPEST hit wins (ties → later in
+  // document order), which is the part of real stacking that matters here.
+  const best = { el: null, depth: -1 };
+  const walk = (el, depth) => {
+    if (hit(el) && depth >= best.depth) { best.el = el; best.depth = depth; }
+    for (const c of el.children) walk(c, depth + 1);
+  };
+  // An explicit occluder wins over the tree, whatever the geometry says — it
+  // models a stacking context this stub does not implement.
+  for (const o of occluders) {
+    if (!hit(o)) continue;
+    const inner = { el: o, depth: -1 };
+    const w2 = (el, depth) => {
+      if (hit(el) && depth >= inner.depth) { inner.el = el; inner.depth = depth; }
+      for (const c of el.children) w2(c, depth + 1);
+    };
+    w2(o, 0);
+    return inner.el;
+  }
+  walk(root, 0);
+  return best.el;
+}
+
+function mountDocument(root, { detachedNodes = [], occluders = [] } = {}) {
   const doc = {
     body: root,
+    elementFromPoint: (x, y) => elementFromPointIn(root, x, y, occluders),
     querySelectorAll: (s) => [
       ...root.querySelectorAll(s),
       ...detachedNodes.filter((n) => n.matches(s)),
@@ -143,4 +206,30 @@ function mountDocument(root, { detachedNodes = [] } = {}) {
   return doc;
 }
 
-export { El, mountDocument };
+/**
+ * window.getComputedStyle, backed by each El's own `style` bag.
+ *
+ * Opt-in (not installed by mountDocument) because most suites want no `window` at
+ * all — several in-page payloads branch on window.TradingViewApi, and a bare
+ * window would change which branch they take. Additive: an existing
+ * globalThis.window is preserved and only getComputedStyle is added.
+ *
+ * Defaults are the PERMISSIVE ones (pointer-events:auto, opacity:1) so a fixture
+ * that says nothing about style behaves exactly as it did before this existed.
+ */
+function installComputedStyle() {
+  const prev = globalThis.window || {};
+  globalThis.window = {
+    ...prev,
+    getComputedStyle: (el) => ({
+      pointerEvents: el?.style?.pointerEvents ?? 'auto',
+      opacity: el?.style?.opacity ?? '1',
+      visibility: el?.style?.visibility ?? 'visible',
+      display: el?.style?.display ?? 'block',
+      zIndex: el?.style?.zIndex ?? 'auto',
+    }),
+  };
+  return globalThis.window;
+}
+
+export { El, mountDocument, installComputedStyle };
