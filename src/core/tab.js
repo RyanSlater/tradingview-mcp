@@ -2,7 +2,7 @@
  * Core tab management logic.
  * Controls TradingView Desktop tabs via CDP and Electron keyboard shortcuts.
  */
-import { getClient, evaluate, connectTo } from '../connection.js';
+import { getClient, evaluate, connectTo, getBoundTargetId, getTargetInfo } from '../connection.js';
 
 const CDP_HOST = 'localhost';
 const CDP_PORT = 9222;
@@ -120,7 +120,26 @@ export async function newTab() {
 }
 
 /**
- * Close the current tab via keyboard shortcut (Ctrl+W / Cmd+W).
+ * Close the CDP-bound tab, VERIFIED by target-id diff.
+ *
+ * This used to return `{ success: true, action: 'tab_closed' }` unconditionally
+ * after a 1s sleep — it computed tabs_before and tabs_after and then never
+ * compared them. Observed live 2026-08-13: `tabs_before: 8, tabs_after: 8`,
+ * tab still present, reported as a success. That is the same false-success
+ * defect newTab() was fixed for (OQ-4, 2026-08-01): on long-uptime TradingView
+ * the Electron accelerator is silently swallowed.
+ *
+ * Two routes, same verification. Route 1 is the Ctrl+W / Cmd+W accelerator.
+ * Route 2 is window.close() evaluated INSIDE the bound tab, which is the route
+ * that worked on 2026-08-13 — and is strictly more precise than the
+ * accelerator, because it names the tab by CDP target instead of relying on
+ * which tab the OS happens to have fronted.
+ *
+ * Route 2 necessarily destroys the CDP binding (it closes the page the socket
+ * is attached to). That is reported, not hidden: every subsequent tool will
+ * throw "CDP binding lost" until the caller re-binds, which is the correct
+ * fail-closed behavior and far safer than silently re-pointing at a tab the
+ * caller never chose.
  */
 export async function closeTab() {
   const before = await list();
@@ -128,23 +147,120 @@ export async function closeTab() {
     throw new Error('Cannot close the last tab. Use tv_launch to restart TradingView instead.');
   }
 
-  const c = await getClient();
-  const isMac = process.platform === 'darwin';
-  const mod = isMac ? 4 : 2;
+  // Which tab are we actually going to close? An explicit tab_bind/tab_switch
+  // binding wins; otherwise it is whichever target the connection resolved to.
+  let boundId = getBoundTargetId();
+  if (!boundId) {
+    try { boundId = (await getTargetInfo())?.id ?? null; } catch { boundId = null; }
+  }
+  const boundTab = before.tabs.find(t => t.id === boundId) || null;
 
-  await c.Input.dispatchKeyEvent({
-    type: 'keyDown',
-    modifiers: mod,
-    key: 'w',
-    code: 'KeyW',
-    windowsVirtualKeyCode: 87,
-  });
-  await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'w', code: 'KeyW' });
+  const findGone = async (timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 400));
+      let now;
+      try { now = await list(); } catch { continue; }
+      const gone = before.tabs.filter(t => !now.tabs.some(n => n.id === t.id));
+      if (gone.length) return { state: now, gone };
+    }
+    return null;
+  };
 
-  await new Promise(r => setTimeout(r, 1000));
+  const routeErrors = {};
+  let hit = null;
+  let route = null;
+  let bindingLost = false;
 
-  const after = await list();
-  return { success: true, action: 'tab_closed', tabs_before: before.tab_count, tabs_after: after.tab_count };
+  // ROUTE ORDER MATTERS (review 2026-08-13, A3-C4). window.close() goes FIRST
+  // because it is the PRECISE route: it names the tab by CDP target. The Ctrl+W
+  // accelerator acts on whichever tab the OS has fronted, and bound != fronted is
+  // a fully supported state here — `tab_bind` exists specifically to re-point CDP
+  // WITHOUT fronting a tab. Trying the accelerator first therefore risked closing
+  // a tab the caller never named and reporting success for it.
+  if (boundTab) {
+    // window.close() closes the page this evaluation runs in, so the socket dies
+    // mid-call. A throw here is the EXPECTED outcome, not a failure — the id-diff
+    // below is what decides.
+    try { await evaluate('window.close()'); } catch { /* socket died with the tab */ }
+    bindingLost = true;
+    hit = await findGone(4000);
+    route = 'window_close_bound_tab';
+    if (!hit) routeErrors.window_close = 'window.close() was dispatched but no CDP target disappeared within the ~4s poll window';
+  } else {
+    routeErrors.window_close = 'skipped — could not identify which CDP target this connection is bound to, and window.close() must never fire at a tab the caller did not choose';
+  }
+
+  // Fallback only: the accelerator, for when the bound tab is unknown or the
+  // precise route did not take.
+  if (!hit) {
+    try {
+      const c = await getClient();
+      const isMac = process.platform === 'darwin';
+      const mod = isMac ? 4 : 2;
+      await c.Input.dispatchKeyEvent({
+        type: 'keyDown', modifiers: mod, key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87,
+      });
+      await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'w', code: 'KeyW' });
+      hit = await findGone(3000);
+      route = 'accelerator_ctrl_w';
+      if (!hit) routeErrors.accelerator_ctrl_w = 'no CDP target disappeared within the ~3s poll window (Electron swallows the accelerator on long-uptime TradingView)';
+    } catch (e) {
+      routeErrors.accelerator_ctrl_w = `could not dispatch the accelerator: ${e.message}`;
+    }
+  }
+
+  if (!hit) {
+    const after = await list();
+    return {
+      success: false,
+      action: 'tab_close_failed',
+      tabs_before: before.tab_count,
+      tabs_after: after.tab_count,
+      closed_tab_id: null,
+      verified: false,
+      route_errors: routeErrors,
+      ...(bindingLost ? { cdp_binding: 'possibly_lost' } : {}),
+      error: `No tab was closed (${before.tab_count} before, ${after.tab_count} after). Nothing is claimed closed. `
+        + 'Close the tab in TradingView directly, or use tab_switch to front the intended tab and retry.',
+    };
+  }
+
+  const closedIds = hit.gone.map(t => t.id);
+  const closedBound = boundId ? closedIds.includes(boundId) : null;
+  const warnings = [];
+  if (hit.gone.length > 1) {
+    warnings.push(`${hit.gone.length} tabs disappeared during this call — only one was requested. Ids: ${closedIds.join(', ')}.`);
+  }
+  if (boundId && closedBound === false) {
+    warnings.push(`The tab that closed (${closedIds.join(', ')}) is NOT the tab this connection was bound to (${boundId}). The accelerator acts on whichever tab the OS has fronted, which may differ from the CDP binding — verify before relying on this.`);
+  }
+
+  // A tab closed, but not the one this connection names. That is NOT the close
+  // the caller asked for, and reporting it as a success is the exact
+  // "success for something that did not happen" shape this tool was fixed for.
+  const wrongTab = !!(boundId && closedBound === false);
+
+  return {
+    success: !wrongTab,
+    action: wrongTab ? 'tab_close_wrong_tab' : 'tab_closed',
+    ...(wrongTab
+      ? { error: `A tab closed, but NOT the one this connection is bound to (${boundId}); ${closedIds.join(', ')} closed instead. The close you asked for did not happen, and nothing is claimed about the bound tab. A tab WAS destroyed — do not blindly retry.` }
+      : {}),
+    route,
+    verified: true,
+    tabs_before: before.tab_count,
+    tabs_after: hit.state.tab_count,
+    closed_tab_id: closedIds[0],
+    ...(closedIds.length > 1 ? { additional_closed_tab_ids: closedIds.slice(1) } : {}),
+    ...(warnings.length ? { warnings } : {}),
+    ...(bindingLost || closedBound
+      ? {
+        cdp_binding: 'lost',
+        note: 'The closed tab was the one CDP was bound to, so the binding is gone. Every subsequent tool will refuse with "CDP binding lost" until you call tab_list + tab_bind/tab_switch — that refusal is deliberate, not a bug.',
+      }
+      : {}),
+  };
 }
 
 /** Re-point the CDP client to a target and PROVE it by reading the page's own

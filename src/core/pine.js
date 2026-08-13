@@ -4533,6 +4533,12 @@ export function composeRelinkOutcome({ native = null, legend = null, decision = 
   // measurement — the wrapper centre is a point over the chart and is never
   // clicked, so the old wrapper-centre click token can no longer appear.
   const expanded = (attempt.clicks_performed || []).includes('legend_toggler');
+  // A verification that never produced an answer. `verify_error` is the CDP-side
+  // throw (openScript catches it so the relink outcome survives); `error` is the
+  // in-page fetch/JSON rejection the payload's own .catch returns. Both mean the
+  // same thing to a caller — the buffer readback is UNKNOWN — and neither may be
+  // laundered into a silent null.
+  const verifyError = verify?.verify_error ?? verify?.error ?? null;
 
   if (attempt.relinked) {
     const routeName = isLegend
@@ -4582,13 +4588,23 @@ export function composeRelinkOutcome({ native = null, legend = null, decision = 
       lines: verify?.lines ?? null,
       // M2: on Monaco binding ambiguity the readback cannot be trusted — report
       // buffer_matches_saved as null (unknown), NOT a clean false, and surface why.
-      buffer_matches_saved: verify?.bind_error ? null : (verify?.buffer_matches_saved ?? null),
+      buffer_matches_saved: (verify?.bind_error || verifyError) ? null : (verify?.buffer_matches_saved ?? null),
       ...(verify?.bind_error ? { buffer_verify_bind_error: verify.bind_error } : {}),
+      // 2026-08-13: the verification can fail OUTRIGHT — the CDP evaluation can
+      // throw (a malformed payload did exactly that, live) or the in-page fetch
+      // can reject. Either way the relink still happened and must still be
+      // reported; the unknown is confined to the buffer readback and NAMED here
+      // rather than presented as a clean unverified pass.
+      ...(verifyError ? { buffer_verify_error: verifyError } : {}),
       // A2-N3: derived from the route that actually ran. Hard-coding 'native_ui'
       // on a legend-route success contradicted `method` in the same object.
       source: isLegend ? 'legend_source_code_ui' : 'native_ui',
       audit_note: verify?.bind_error
         ? `${routeName} relinked the save target; a save now writes THIS script. NOTE: the post-open buffer readback could not bind a single Monaco instance (${verify.bind_error}) — buffer_matches_saved is UNKNOWN, not confirmed. Verify the visible editor before relying on it.`
+        : verifyError
+        ? `${routeName} relinked the save target${attempt.editor_host ? ` in the ${attempt.editor_host} editor` : ''}; a save now writes THIS script. NOTE: the post-open buffer verification did not run to completion (${verifyError}) — buffer_matches_saved is UNKNOWN, not confirmed. The RELINK itself is confirmed by editor_linked_title above; only the buffer readback is missing. Verify the visible editor before relying on it`
+          + (isLegend ? ', and pass editor_host="overlay" (or target) on the follow-up save/compile so it acts on THAT editor, not the docked one' : '')
+          + '. Still audit pine_list_scripts after any save.'
         : `${routeName} relinked the save target${attempt.editor_host ? ` in the ${attempt.editor_host} editor` : ''}; a save now writes THIS script`
           + (isLegend ? ' — pass editor_host="overlay" (or target) on the follow-up save/compile so it acts on THAT editor, not the docked one' : '')
           + '. Still audit pine_list_scripts after any save.',
@@ -4698,7 +4714,24 @@ export async function openScript({ name, exact = false, relink = true, ...opts }
         ? { ...opts, editorHost: 'overlay', target: attempt.editor_linked_title ?? match.name }
         : opts;
       const verifySel = hostSelector(verifyOpts, attempt.editor_linked_title ?? match.name);
-      verify = await evaluateAsync(`
+      // NON-FATAL SEAM (2026-08-13). The relink has ALREADY HAPPENED by the time
+      // this runs — the save target moved, and that is the single fact a caller
+      // must be told. Letting this verification throw discarded the entire
+      // outcome: save_target_relinked, editor_linked_title, editor_host,
+      // clicks_performed and save_target_state were all replaced by a bare
+      // "JS evaluation error: …", so on 2026-08-13 the two live pine_open calls
+      // that reached this payload (editor_host unset, and editor_host="overlay")
+      // reported nothing but a SyntaxError — and reaching it means the relink had
+      // already succeeded, because the guard above is `if (attempt.relinked)`. A
+      // caller acting on that ("nothing happened, retry") is one Ctrl+S away
+      // from the incident class this whole module exists to prevent.
+      //
+      // A verification is a NICE-TO-HAVE about the buffer; the relink is the
+      // load-bearing fact. So a failure here degrades to
+      // buffer_matches_saved:null + buffer_verify_error and the outcome is
+      // still composed. It is never upgraded to a clean pass.
+      try {
+        verify = await evaluateAsync(`
         fetch('https://pine-facade.tradingview.com/pine-facade/get/' + ${JSON.stringify(match.id)} + '/' + ${JSON.stringify(match.version)}, { credentials: 'include', cache: 'no-store' })
           .then(function(r) { return r.json(); })
           .then(function(data) {
@@ -4706,17 +4739,34 @@ export async function openScript({ name, exact = false, relink = true, ...opts }
             if (m && m.error) return { bind_error: m.error, saved_chars: (data.source || '').length };
             var buf = (m && m.editor) ? m.editor.getValue() : null;
             var src = data.source || '';
-            // ESCAPING (regression caught 2026-08-11 round 2, pre-delivery): this is a
-            // TEMPLATE LITERAL, so the backslashes must survive into the EMITTED page
-            // source. Written as \r\n / \n they become a real CR/LF here, and the page
-            // then parses "/<CR><LF>/g" — an unterminated regex literal, a SyntaxError
-            // that kills the whole buffer verification (empirically confirmed with
-            // new Function()). They must stay double-escaped.
+            // ESCAPING (caught 2026-08-11 round 2; SHIPPED BROKEN ANYWAY and re-fixed
+            // 2026-08-13): this is a TEMPLATE LITERAL, so every backslash must survive
+            // into the EMITTED page source, and that rule binds COMMENTS TOO — a
+            // comment is text like any other until the page parses it.
+            //
+            // The 2026-08-11 note that used to sit here spelled its own example with
+            // SINGLE backslashes. The template collapsed them to a real CR/LF, which
+            // ended this comment line early and left the rest of the sentence to be
+            // parsed as CODE: a lone slash on its own line, i.e. an unterminated regex
+            // literal. Every call that reached this payload died with
+            // "SyntaxError: Invalid regular expression: missing /" before the fetch
+            // callback ever ran (live, TV Desktop 3.3.0.7992, 2026-08-13) — the note
+            // warning about the bug WAS the bug.
+            //
+            // So: no escape sequence of any kind may appear in this template unless it
+            // is doubled, comments included. tests/payload_syntax.test.js parses every
+            // emitted payload in the repo and fails on any that does not.
             function lf(s) { return (s || '').replace(/\\r\\n/g, '\\n'); }
-            return { buffer_matches_saved: buf !== null && lf(buf) === lf(src), buffer_chars: buf === null ? null : buf.length, saved_chars: src.length, lines: buf === null ? null : buf.split('\\n').length };
+            // buf === null means the readback could not be TAKEN, which is UNKNOWN,
+            // not a clean mismatch — the M2 contract (see composeRelinkOutcome) says
+            // an untrustworthy readback reports null, never a confident false.
+            return { buffer_matches_saved: buf === null ? null : lf(buf) === lf(src), buffer_chars: buf === null ? null : buf.length, saved_chars: src.length, lines: buf === null ? null : buf.split('\\n').length };
           })
           .catch(function(e) { return { error: e.message }; })
       `);
+      } catch (e) {
+        verify = { verify_error: e.message };
+      }
     }
     return composeRelinkOutcome({ native, legend, decision, match, verify });
   }

@@ -24,11 +24,12 @@ export function registerHealthTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('tv_launch', 'Launch TradingView Desktop with Chrome DevTools Protocol (remote debugging) enabled. Auto-detects install location on Mac, Windows (incl. Microsoft Store/MSIX installs), and Linux. If TradingView is already running WITH CDP it is reused; if running WITHOUT CDP the tool REFUSES (launching over a running instance cannot enable the port) unless kill_existing=true.', {
+  server.tool('tv_launch', 'Launch TradingView Desktop with Chrome DevTools Protocol (remote debugging) enabled. Auto-detects install location on Mac, Windows (incl. Microsoft Store/MSIX installs), and Linux. If TradingView is already running WITH CDP it is reused; if running WITHOUT CDP the tool REFUSES (launching over a running instance cannot enable the port) unless kill_existing=true. To RESTART a healthy CDP-enabled instance (e.g. to clear a wedged Indicators dialog), pass restart=true — kill_existing does not do that and now says so instead of silently no-opping.', {
     port: z.coerce.number().optional().describe('CDP port (default 9222)'),
-    kill_existing: z.boolean().optional().describe('Force-kill a running TradingView and relaunch (default false). Applies ONLY when TradingView is running WITHOUT CDP — an instance already answering on the CDP port is always reused as-is and never killed, even if this is true. A running non-CDP instance is otherwise refused, to protect unsaved work.'),
-  }, async ({ port, kill_existing }) => {
-    try { return jsonResult(await core.launch({ port, kill_existing })); }
+    kill_existing: z.boolean().optional().describe('Force-kill a running TradingView that is BLOCKING the debug port, then relaunch (default false). Applies only when TradingView is running WITHOUT CDP. If CDP is already answering, this flag has nothing to do and the call now REFUSES with an explanation rather than returning a silent no-op success — use restart=true for that case.'),
+    restart: z.boolean().optional().describe('Force-kill TradingView and relaunch it EVEN IF it is healthy and already CDP-enabled (default false). This is the supported restart path; TradingView Desktop ignores WM_CLOSE, so force-kill is the only route. DESTRUCTIVE: unsaved chart/layout/Pine-editor state is lost and every existing tab binding goes stale (re-bind with tab_list + tab_bind/tab_switch afterwards). If both restart and kill_existing are passed, restart governs and kill_existing is ignored.'),
+  }, async ({ port, kill_existing, restart }) => {
+    try { return jsonResult(await core.launch({ port, kill_existing, restart })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 }

@@ -213,19 +213,90 @@ function isTvProcessRunning(platform) {
   }
 }
 
-export async function launch({ port, kill_existing } = {}) {
+/**
+ * Force-terminate every TradingView process and wait for the CDP port to be
+ * released. This is the ONLY route that works: TradingView Desktop ignores
+ * WM_CLOSE (verified 2026-08-13 — CloseMainWindow() left the app running and
+ * the process count went 15 → 16), so there is no graceful path to attempt
+ * first. Returns whether the port actually went away.
+ */
+async function forceKillTradingView(platform, cdpPort) {
+  try {
+    if (platform === 'win32') execSync('taskkill /F /IM TradingView.exe /T', { timeout: 10000 });
+    else execSync('pkill -f TradingView', { timeout: 5000 });
+  } catch { /* already gone, or raced to exit */ }
+  // Both conditions matter, and the PORTLESS case is why. There the port was
+  // never answering, so a port-only check returns on the first 500ms poll having
+  // confirmed nothing at all — and relaunching over a surviving process just
+  // hands off to it WITHOUT enabling the debug port, the exact trap this
+  // function exists to avoid. Wait for the processes to be gone too.
+  for (let i = 0; i < 15; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    if (await probeCdp(cdpPort)) continue;
+    if (!isTvProcessRunning(platform)) return { port_released: true, still_running: false };
+  }
+  return { port_released: !(await probeCdp(cdpPort)), still_running: isTvProcessRunning(platform) };
+}
+
+export async function launch({ port, kill_existing, restart } = {}) {
   const cdpPort = port || 9222;
   const platform = process.platform;
 
-  // 1) CDP already answering? The running instance is usable as-is.
+  // 1) CDP already answering? The running instance is usable as-is — UNLESS the
+  //    caller explicitly asked for a restart.
+  //
+  //    2026-08-13 (defect): `kill_existing: true` was IGNORED entirely in this
+  //    branch. It only ever force-killed a PORTLESS instance, so a caller asking
+  //    to restart a CDP-enabled TradingView got `already_running` +
+  //    "nothing launched, nothing killed" and a silent no-op — there was no
+  //    supported restart path at all, and WM_CLOSE is ignored by the app. The
+  //    session that hit this had to reach outside the tool and Stop-Process the
+  //    tree by hand.
+  //
+  //    Restarting a HEALTHY instance is a different and more destructive act
+  //    than clearing a portless blocker: it discards unsaved chart, layout and
+  //    Pine-editor state that was working fine a moment ago. So it gets its own
+  //    explicit flag rather than being folded into kill_existing, and
+  //    kill_existing REFUSES here instead of pretending to have done something.
   const alive = await probeCdp(cdpPort);
-  if (alive) {
+  if (alive && restart !== true) {
+    if (kill_existing === true) {
+      throw new Error(
+        `TradingView is already running WITH CDP enabled on port ${cdpPort}, so kill_existing has NOTHING to do here `
+        + '— it only force-kills an instance that is blocking the debug port. Nothing was killed and nothing was launched. '
+        + 'If you meant "restart TradingView" (e.g. to clear a wedged Indicators dialog or a stale render), '
+        + 'call tv_launch again with restart=true: that force-kills the running instance and relaunches it with the port. '
+        + 'It DISCARDS unsaved chart/layout/Pine-editor state — TradingView ignores WM_CLOSE, so there is no graceful alternative. '
+        + 'If you meant "just use the running instance", drop kill_existing.'
+      );
+    }
     return {
       success: true, already_running: true, cdp_ready: true,
       cdp_port: cdpPort, cdp_url: `http://localhost:${cdpPort}`,
       browser: alive.Browser, user_agent: alive['User-Agent'],
-      note: 'TradingView is already running with CDP enabled — reusing it (nothing launched, nothing killed). The CDP port was confirmed responding; run tv_health_check to confirm a TradingView chart target is actually present (the port alone does not prove it).',
+      note: 'TradingView is already running with CDP enabled — reusing it (nothing launched, nothing killed). The CDP port was confirmed responding; run tv_health_check to confirm a TradingView chart target is actually present (the port alone does not prove it). Pass restart=true if you need it restarted instead.',
     };
+  }
+
+  // 1b) Explicit restart of a CDP-enabled instance.
+  let restarted = false;
+  if (alive && restart === true) {
+    const killed = await forceKillTradingView(platform, cdpPort);
+    if (!killed.port_released) {
+      throw new Error(
+        `restart=true: force-kill was issued but CDP port ${cdpPort} is STILL responding after ~7.5s, so TradingView did not go down. `
+        + 'Nothing was relaunched — a second instance over a live one would not take the port anyway. '
+        + 'Close TradingView manually and re-run tv_launch.'
+      );
+    }
+    if (killed.still_running) {
+      throw new Error(
+        `restart=true: CDP port ${cdpPort} was released but TradingView processes are STILL running after ~7.5s. `
+        + 'Nothing was relaunched — launching over a surviving instance hands off to it and does NOT enable the debug port. '
+        + 'Close TradingView manually and re-run tv_launch.'
+      );
+    }
+    restarted = true;
   }
 
   // 2) Running WITHOUT the debug port? Launching over a running instance
@@ -233,21 +304,25 @@ export async function launch({ port, kill_existing } = {}) {
   //    existing one), so the only paths are user-closes-it or force-kill.
   //    Force-kill risks unsaved chart/layout/editor state — refuse unless
   //    explicitly told (kill_existing now defaults FALSE, was true).
-  const running = isTvProcessRunning(platform);
-  if (running && kill_existing !== true) {
+  const running = !restarted && isTvProcessRunning(platform);
+  if (running && kill_existing !== true && restart !== true) {
     throw new Error(
       `TradingView is already running WITHOUT remote debugging (CDP port ${cdpPort} not responding). `
       + 'Launching a second instance would NOT enable the port, so refusing to proceed. Options: '
       + '(1) close TradingView yourself (protects unsaved work), then re-run tv_launch; '
-      + '(2) re-run with kill_existing=true to force-kill and relaunch — unsaved chart/layout/editor state will be lost.'
+      + '(2) re-run with kill_existing=true (or restart=true) to force-kill and relaunch — unsaved chart/layout/editor state will be lost.'
     );
   }
-  if (running && kill_existing === true) {
-    try {
-      if (platform === 'win32') execSync('taskkill /F /IM TradingView.exe', { timeout: 5000 });
-      else execSync('pkill -f TradingView', { timeout: 5000 });
-      await new Promise(r => setTimeout(r, 1500));
-    } catch { /* raced to exit */ }
+  if (running && (kill_existing === true || restart === true)) {
+    const killed = await forceKillTradingView(platform, cdpPort);
+    if (killed.still_running) {
+      throw new Error(
+        'Force-kill was issued but TradingView processes are STILL running after ~7.5s. Nothing was relaunched: '
+        + 'launching over a surviving instance hands off to it and does NOT enable the debug port. '
+        + 'Close TradingView manually and re-run tv_launch.'
+      );
+    }
+    restarted = true;
   }
 
   const pathMap = {
@@ -325,12 +400,18 @@ export async function launch({ port, kill_existing } = {}) {
         success: true, cdp_ready: true, platform, binary: tvPath, install_kind: installKind, pid: child.pid,
         cdp_port: cdpPort, cdp_url: `http://localhost:${cdpPort}`,
         browser: info.Browser, user_agent: info['User-Agent'],
+        restarted,
+        ...(restarted
+          ? { note: 'A running TradingView was force-killed and relaunched. Unsaved chart/layout/Pine-editor state from the previous instance is GONE, and every CDP tab binding from before the restart is stale — call tab_list + tab_bind/tab_switch before anything else. Run pine_neutralize_buffer if session-restore resurrects a dirty Pine buffer.' }
+          : {}),
       };
     }
   }
 
   return {
     success: true, platform, binary: tvPath, install_kind: installKind, pid: child.pid, cdp_port: cdpPort, cdp_ready: false,
-    warning: 'TradingView launched but CDP not responding yet. It may still be loading. Try tv_health_check in a few seconds.',
+    restarted,
+    warning: 'TradingView launched but CDP not responding yet. It may still be loading. Try tv_health_check in a few seconds.'
+      + (restarted ? ' A running instance WAS force-killed first — its unsaved state is gone and all prior tab bindings are stale.' : ''),
   };
 }

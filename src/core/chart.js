@@ -1,7 +1,7 @@
 /**
  * Core chart control logic.
  */
-import { evaluate, evaluateAsync } from '../connection.js';
+import { evaluate, evaluateAsync, getClient } from '../connection.js';
 import { waitForChartReady } from '../wait.js';
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
@@ -128,13 +128,83 @@ async function openIndicatorsDialog() {
   return { opened: false, reason: 'dialog did not render a search input within timeout' };
 }
 
-async function addUserScriptViaDialog(scriptName, beforeIds) {
+// Drive the dialog's search box the way TradingView's React form actually
+// accepts input (proven live 2026-08-13, after the tool reported "0 rows
+// scanned" because no search had ever run):
+//
+//   1. FOCUS IT WITH A REAL TRUSTED CLICK. A CDP Input.dispatchMouseEvent, not
+//      element.click() — the coordinate is hit-tested first, so a click can
+//      never land on whatever happens to be under a stale rect.
+//   2. Write through React's OWN native value setter
+//      (Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set)
+//      and dispatch BOTH 'input' and 'change'. Assigning input.value directly is
+//      invisible to React: the component re-renders from its own state and the
+//      search never fires.
+//   3. NEVER clear with Ctrl+A. TradingView swallows it, so the selection never
+//      happens and the new text APPENDS to the old — live, that produced the
+//      query "ICT 2022 Model RebuildICT 2022". The native setter replaces the
+//      whole value, so no clear step is needed at all.
+//
+// The value is then READ BACK, so "the search box holds what we meant" is an
+// observation rather than an assumption.
+async function focusSearchInput() {
+  const probe = await evaluate(`
+    (function() {
+      var dlg = ${FIND_DIALOG};
+      if (!dlg) return { ok: false, reason: 'dialog did not appear' };
+      var input = dlg.querySelector('input[type="text"], input[placeholder*="earch"], input');
+      if (!input) return { ok: false, reason: 'search input not found in dialog' };
+      var r = input.getBoundingClientRect();
+      if (!(r.width > 0 && r.height > 0)) return { ok: false, reason: 'search input has a zero-area rect (dialog not laid out)' };
+      var cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2);
+      var at = document.elementFromPoint(cx, cy);
+      var hit = at === input || (at && input.contains(at));
+      return {
+        ok: true, x: cx, y: cy, hit: hit,
+        at_tag: at ? at.tagName : null,
+        at_class: at ? String(at.className).substring(0, 60) : null
+      };
+    })()
+  `);
+  if (!probe?.ok) return { focused: false, reason: probe?.reason || 'could not locate the search input' };
+
+  const warnings = [];
+  if (probe.hit) {
+    const c = await getClient();
+    await c.Input.dispatchMouseEvent({ type: 'mouseMoved', x: probe.x, y: probe.y });
+    await c.Input.dispatchMouseEvent({ type: 'mousePressed', x: probe.x, y: probe.y, button: 'left', buttons: 1, clickCount: 1 });
+    await c.Input.dispatchMouseEvent({ type: 'mouseReleased', x: probe.x, y: probe.y, button: 'left', clickCount: 1 });
+    await new Promise(r => setTimeout(r, 120));
+  } else {
+    // Something is over the input. Say so rather than clicking blind, and fall
+    // back to a programmatic focus, which is weaker but harmless.
+    warnings.push(`the search input's centre hit-tested to ${probe.at_tag}${probe.at_class ? ` .${probe.at_class}` : ''}, not the input — used a programmatic focus() instead of a trusted click`);
+    await evaluate(`
+      (function() {
+        var dlg = ${FIND_DIALOG};
+        var input = dlg && dlg.querySelector('input[type="text"], input[placeholder*="earch"], input');
+        if (input) input.focus();
+        return true;
+      })()
+    `);
+  }
+  return { focused: true, warnings };
+}
+
+async function addUserScriptViaDialog(scriptName, beforeIds, { settleTimeoutMs = 30000 } = {}) {
   const escapedName = JSON.stringify(scriptName);
 
   const opened = await openIndicatorsDialog();
   if (!opened?.opened) {
     return { success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog', step_failed: 'open_dialog', error: opened?.reason || 'Could not open the indicators dialog.' };
   }
+
+  const focus = await focusSearchInput();
+  if (!focus.focused) {
+    await pressEscape();
+    return { success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog', step_failed: 'search_input', error: focus.reason };
+  }
+  const warnings = [...(focus.warnings || [])];
 
   const typed = await evaluate(`
     (function() {
@@ -145,12 +215,37 @@ async function addUserScriptViaDialog(scriptName, beforeIds) {
       var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
       setter.call(input, ${escapedName});
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      return { typed: true };
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      return { typed: true, value_after: input.value, focused: document.activeElement === input };
     })()
   `);
   if (!typed?.typed) {
     await pressEscape();
-    return { success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog', step_failed: 'search_input', error: typed?.reason || 'Could not type into the dialog search box.' };
+    return {
+      success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog',
+      step_failed: 'search_input',
+      // This is the ONE failure in the dialog path that used to drop `warnings` —
+      // i.e. it swallowed the "something is covering the input" note on exactly
+      // the failure that note explains.
+      ...(warnings.length ? { warnings } : {}),
+      error: typed?.reason || 'Could not type into the dialog search box.',
+    };
+  }
+  // The value read-back proves WHAT the box holds; it does not prove the field was
+  // focused. A focus-gated handler can still have been skipped, so say so.
+  if (typed.focused === false) {
+    warnings.push('the search box was NOT the focused element after the click — the query was written through React\'s setter anyway, but a focus-gated handler may not have run');
+  }
+  if (typed.value_after !== scriptName) {
+    await pressEscape();
+    return {
+      success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog',
+      step_failed: 'search_input', search_value: typed.value_after ?? null,
+      search_focused: typed.focused ?? null,
+      ...(warnings.length ? { warnings } : {}),
+      error: `The search box did not take the query: expected ${JSON.stringify(scriptName)}, it reads ${JSON.stringify(typed.value_after ?? null)}. `
+        + 'No search was run, so no result can be trusted. (A value that APPENDS rather than replaces is the Ctrl+A-swallowed signature — this tool never sends Ctrl+A, so suspect a second writer to the field.)',
+    };
   }
 
   await new Promise(r => setTimeout(r, 1200));
@@ -163,48 +258,132 @@ async function addUserScriptViaDialog(scriptName, beforeIds) {
       if (!dlg) return { clicked: false, reason: 'dialog disappeared before results rendered' };
       var rows = dlg.querySelectorAll('[data-role="list-item"], [class*="itemRow"], [class*="listItem"], [data-title]');
       var exact = null, contains = [];
+      var visible = 0;
       for (var i = 0; i < rows.length; i++) {
         if (rows[i].offsetParent === null) continue;
+        visible++;
         var t = norm(rows[i].getAttribute('data-title') || rows[i].textContent).toLowerCase();
         if (!t) continue;
         if (t === target) { exact = rows[i]; break; }
         if (t.indexOf(target) !== -1) contains.push(rows[i]);
       }
       var pick = exact || (contains.length > 0 ? contains[0] : null);
-      if (!pick) return { clicked: false, reason: 'no result row matched "' + target + '" (' + rows.length + ' rows scanned)' };
+      // Diagnostics that survive the failure seam. "0 rows" has two completely
+      // different causes and the old message could not tell them apart:
+      //   - the search genuinely matched nothing, or
+      //   - TradingView rendered NO CONTENT PANE AT ALL (live 2026-08-13: the
+      //     whole indicators-dialog element had textContent.length == 161, i.e.
+      //     the sidebar and nothing else, for built-ins as well as user scripts).
+      // The second is a TV render failure that a restart clears; the first is a
+      // caller-side naming problem. Telling a caller to fix its script name when
+      // the dialog is broken sends it down a dead end, so both numbers are
+      // reported and the classification is stated as an inference.
+      var input = dlg.querySelector('input[type="text"], input[placeholder*="earch"], input');
+      var diag = {
+        rows_scanned: rows.length,
+        // VISIBLE rows are what the classifier must key on: rows.length counts
+        // nodes the match loop skipped as invisible, so one leftover hidden
+        // [data-title] node in a dead pane would read as "the dialog rendered
+        // rows, none matched" — the exact misdirection this diagnostic exists
+        // to prevent.
+        rows_visible: visible,
+        dialog_text_len: (dlg.textContent || '').length,
+        search_value: input ? input.value : null
+      };
+      if (!pick) return { clicked: false, reason: 'no result row matched "' + target + '"', diag: diag };
       var title = norm(pick.getAttribute('data-title') || pick.textContent).substring(0, 80);
       pick.click();
-      return { clicked: true, row_title: title, match: exact ? 'exact' : 'contains' };
+      return { clicked: true, row_title: title, match: exact ? 'exact' : 'contains', diag: diag };
     })()
   `);
 
   if (!rowClicked?.clicked) {
     await pressEscape();
-    return { success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog', step_failed: 'result_row', error: rowClicked?.reason || 'No matching row in the indicators dialog.' };
+    const d = rowClicked?.diag || {};
+    // Sidebar-only is the observed render-failure shape: no rows at all AND
+    // almost no text in the entire dialog. A healthy dialog that simply matched
+    // nothing still renders its result pane, its empty-state copy and its
+    // categories, which is far more than this.
+    const renderFailed = (d.rows_visible ?? d.rows_scanned) === 0
+      && typeof d.dialog_text_len === 'number' && d.dialog_text_len <= 400;
+    return {
+      success: false, action: 'add', indicator: scriptName, method: 'user_script_dialog',
+      step_failed: renderFailed ? 'dialog_render_failed' : 'result_row',
+      rows_scanned: d.rows_scanned ?? null,
+      rows_visible: d.rows_visible ?? null,
+      dialog_text_len: d.dialog_text_len ?? null,
+      search_value: d.search_value ?? null,
+      ...(warnings.length ? { warnings } : {}),
+      error: renderFailed
+        ? `The Indicators dialog rendered NO content pane: 0 rows and only ${d.dialog_text_len} characters of text in the entire dialog (sidebar only). `
+          + `The search box does hold ${JSON.stringify(d.search_value ?? null)}, so the query registered — TradingView simply drew nothing, for built-ins as well as user scripts. `
+          + 'This is a TradingView render failure, NOT a wrong script name: do not retry with a different name. It was cleared by restarting the app (tv_launch with restart=true).'
+        : `${rowClicked?.reason || 'No matching row in the indicators dialog'} — ${d.rows_scanned} rows matched the row selector (${d.rows_visible} visible and scanned), `
+          + `with ${JSON.stringify(d.search_value ?? null)} in the search box. The dialog IS rendering (${d.dialog_text_len} chars of content), so this looks like a name mismatch: check pine_list_scripts for the exact saved name.`,
+    };
   }
 
   // The study lands ASYNC — polling for a new id is required (a single fixed
   // wait false-negatives; observed live 2026-07-14, adds surfaced >1.5s later).
+  //
+  // The old window was 8 x 600ms ≈ 5s, and it was simply too short for a large
+  // script. Live 2026-08-13: a 90KB user script was clicked (row_match "exact"),
+  // TradingView compiled and applied it successfully, and chart_get_state
+  // immediately afterwards showed it on the chart — but the poll had already
+  // given up, so the tool reported failure for a study that WAS added. A caller
+  // that retries on that report double-adds. The window is now caller-tunable
+  // and defaults to 30s; compile time scales with source size, so no fixed
+  // number is right for every script.
+  const started = Date.now();
+  const deadline = started + Math.max(1000, settleTimeoutMs);
   let newIds = [];
-  for (let i = 0; i < 8; i++) {
+  while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 600));
     const after = await evaluate(`${CHART_API}.getAllStudies().map(function(s) { return s.id; })`);
     newIds = (after || []).filter(id => !(beforeIds || []).includes(id));
     if (newIds.length > 0) break;
   }
+  // Real elapsed time, not polls x 600: each iteration also pays a CDP
+  // round-trip, so a poll-count estimate understates the wait — and this number
+  // is exactly what a caller uses to decide whether to raise settle_timeout_ms.
+  const waitedMs = Date.now() - started;
 
   await pressEscape();
 
+  if (newIds.length === 0) {
+    // NOT the same failure as "no row matched" — the row WAS clicked, so this
+    // add may still be in flight. Naming it separately matters: the remedy is to
+    // look at the chart, never to click another row.
+    return {
+      success: false,
+      action: 'add',
+      indicator: scriptName,
+      method: 'user_script_dialog',
+      step_failed: 'study_pending',
+      row_clicked: rowClicked.row_title,
+      row_match: rowClicked.match,
+      entity_id: null,
+      new_study_count: 0,
+      waited_ms: waitedMs,
+      ...(warnings.length ? { warnings } : {}),
+      error: `The dialog row "${rowClicked.row_title}" was clicked (match: ${rowClicked.match}) but no new study id appeared within ~${Math.round(waitedMs / 1000)}s. `
+        + 'This is NOT "the script was not found" — the click landed. Either it is still compiling (large scripts take longer; re-run with a bigger settle_timeout_ms), '
+        + 'or TradingView suppressed it as a duplicate because the script is already on the chart. '
+        + 'Check chart_get_state BEFORE retrying — retrying on a study that did land will add a SECOND copy.',
+    };
+  }
+
   return {
-    success: newIds.length > 0,
+    success: true,
     action: 'add',
     indicator: scriptName,
     method: 'user_script_dialog',
     row_clicked: rowClicked.row_title,
     row_match: rowClicked.match,
-    entity_id: newIds[0] || null,
+    entity_id: newIds[0],
     new_study_count: newIds.length,
-    error: newIds.length === 0 ? 'Dialog row "' + rowClicked.row_title + '" was clicked but no new study appeared within ~5s. If the script is already on the chart, TradingView may suppress a duplicate; otherwise verify manually.' : undefined,
+    waited_ms: waitedMs,
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 
@@ -222,8 +401,9 @@ async function pressEscape() {
   } catch { /* dialog may already be closed */ }
 }
 
-export async function manageIndicator({ action, indicator, entity_id, inputs: inputsRaw }) {
+export async function manageIndicator({ action, indicator, entity_id, inputs: inputsRaw, settle_timeout_ms }) {
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
+  const settleTimeoutMs = Number(settle_timeout_ms) > 0 ? Number(settle_timeout_ms) : 30000;
 
   if (action === 'add') {
     const inputArr = inputs ? Object.entries(inputs).map(([k, v]) => ({ id: k, value: v })) : [];
@@ -264,7 +444,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
 
     if (subMatches.length === 1) {
       const scriptName = subMatches[0].name || subMatches[0].title;
-      return addUserScriptViaDialog(scriptName, before);
+      return addUserScriptViaDialog(scriptName, before, { settleTimeoutMs });
     }
     if (subMatches.length > 1) {
       return {

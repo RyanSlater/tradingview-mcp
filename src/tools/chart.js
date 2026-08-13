@@ -34,8 +34,9 @@ export function registerChartTools(server) {
     indicator: z.string().describe('For built-ins, the FULL name: "Relative Strength Index", "MACD", "Bollinger Bands", "Moving Average Exponential" (short names like RSI/EMA do NOT work). For a saved user Pine script, pass its exact saved name (a unique substring also resolves).'),
     entity_id: z.string().optional().describe('Entity ID to remove (from chart_get_state). Required for remove.'),
     inputs: z.string().optional().describe('JSON string of input overrides for the indicator (e.g., \'{"length": 20}\')'),
-  }, async ({ action, indicator, entity_id, inputs }) => {
-    try { return jsonResult(await core.manageIndicator({ action, indicator, entity_id, inputs })); }
+    settle_timeout_ms: z.coerce.number().optional().describe('How long to wait for an added USER script to appear on the chart, in ms (default 30000). Compile time scales with source size — a ~90KB Pine script needed well over the old 5s window, and the tool reported failure for a study that had actually landed. On timeout the result is step_failed="study_pending" (the row WAS clicked) — check chart_get_state before retrying, or a retry double-adds.'),
+  }, async ({ action, indicator, entity_id, inputs, settle_timeout_ms }) => {
+    try { return jsonResult(await core.manageIndicator({ action, indicator, entity_id, inputs, settle_timeout_ms })); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
