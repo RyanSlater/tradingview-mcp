@@ -141,9 +141,16 @@ export function matchOption(options, wanted, { exact = false } = {}) {
     ['exact_ignoring_version', (o) => stripVersionSuffix(o).toLowerCase() === wantBase],
   ];
   if (!exact) {
+    // The floor binds the PREFIX tier too (A2 finding OWN-4): without it a
+    // two-letter `indicator: "MA"` matched "MACD v1.0" as the only hit — no
+    // ambiguity refusal — which is the same wrong-study failure the substring
+    // floor was added to stop, through the one tier that fix did not touch.
+    // A genuinely 2-3 character study name is still reachable: tiers 1 and 2
+    // (exact / exact-ignoring-version) run before the floor applies.
     tiers.push(['prefix', (o) => {
       const base = stripVersionSuffix(o).toLowerCase();
-      return base.length > 0 && (base.startsWith(wantBase) || wantBase.startsWith(base));
+      return wantBase.length >= SUBSTRING_MIN && base.length > 0
+        && (base.startsWith(wantBase) || wantBase.startsWith(base));
     }]);
     // Review fix (A1 finding 4, 2026-08-31). The first cut accepted a substring
     // match in EITHER direction with no length floor, so `indicator: "MA"`
@@ -557,8 +564,6 @@ export async function create({ condition, price, message, indicator, study_condi
     indicatorApplied = true;
     indicatorMatched = r.matched;
     formReady = await evaluate(LOCATE_CREATE_FORM);
-    await assertFormStillThere(formReady, 'the trigger was selected');
-    await assertFormStillThere(formReady, 'the condition was selected');
     await assertFormStillThere(formReady, 'the indicator was selected');
   }
 
@@ -589,6 +594,7 @@ export async function create({ condition, price, message, indicator, study_condi
       conditionApplied = true;
       // Re-locate the form (the dropdown pick can re-render it).
       formReady = await evaluate(LOCATE_CREATE_FORM);
+      await assertFormStillThere(formReady, 'the condition was selected');
     }
   }
 
@@ -665,6 +671,7 @@ export async function create({ condition, price, message, indicator, study_condi
       }
       triggerApplied = true;
       formReady = await evaluate(LOCATE_CREATE_FORM);
+      await assertFormStillThere(formReady, 'the trigger was selected');
     }
   }
 

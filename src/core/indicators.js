@@ -110,8 +110,11 @@ export async function setInputs({ entity_id, inputs: inputsRaw, expect_layout })
 }
 
 export async function toggleVisibility({ entity_id, visible, expect_layout }) {
-  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_toggle_visibility' });
   if (!entity_id) throw new Error('entity_id is required. Use chart_get_state to find study IDs.');
+  // Guard AFTER the pure argument checks (review fix, 2026-08-31): a bad
+  // argument must not cost a CDP round-trip, and its clean error must not be
+  // maskable by a connection error.
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_toggle_visibility' });
   if (typeof visible !== 'boolean') throw new Error('visible must be a boolean (true or false)');
 
   const escapedId = entity_id.replace(/'/g, "\\'");

@@ -529,3 +529,53 @@ describe('create() — review fixes', () => {
     assert.match(createBody, /price_operator/);
   });
 });
+
+// ── Agent-2 findings (applied 2026-08-31) ──────────────────────────────────
+describe('create() — every re-locate is checked, at its own site (A2 OWN-2)', () => {
+  const src = read('src', 'core', 'alerts.js');
+  const createBody = src.slice(src.indexOf('export async function create'), src.indexOf('export async function list'));
+
+  it('has exactly one assertFormStillThere per RE-locate, none stacked', () => {
+    const lines = createBody.split('\n');
+    const idx = [];
+    lines.forEach((l, i) => { if (/formReady = await evaluate\(LOCATE_CREATE_FORM\);/.test(l)) idx.push(i); });
+    assert.equal(idx.length, 4, 'initial locate + 3 re-locates');
+    // The first is the retry loop, guarded by its own `if (formReady?.found) break;`.
+    assert.match(lines[idx[0] + 1], /if \(formReady\?\.found\) break;/);
+    // Each of the other three is followed IMMEDIATELY by its own check.
+    for (const i of idx.slice(1)) {
+      assert.match(lines[i + 1], /await assertFormStillThere\(formReady,/, `no check after line ${i}`);
+    }
+    // And no site carries more than one (the copy-paste failure A2 caught).
+    for (const i of idx.slice(1)) {
+      assert.doesNotMatch(lines[i + 2] || '', /await assertFormStillThere\(/, `stacked check after line ${i}`);
+    }
+  });
+
+  it('each check names the step it actually follows', () => {
+    const order = (createBody.match(/assertFormStillThere\(formReady, '([^']+)'\)/g) || [])
+      .map((m) => m.match(/'([^']+)'/)[1]);
+    assert.deepEqual(order, [
+      'the indicator was selected',
+      'the condition was selected',
+      'the trigger was selected',
+    ], 'labels must match the flow order, not be copy-pasted');
+  });
+});
+
+describe('matchOption — the length floor binds the PREFIX tier too (A2 OWN-4)', () => {
+  it('a two-letter name no longer prefix-matches a longer study', () => {
+    const m = matchOption(['MACD v1.0'], 'MA');
+    assert.equal(m.index, -1, 'MA must not select MACD');
+  });
+
+  it('a genuinely short study name is still reachable by the exact tiers', () => {
+    assert.equal(matchOption(['MA v1.0', 'MACD v1.0'], 'MA').matched, 'MA v1.0');
+    assert.equal(matchOption(['MA', 'MACD v1.0'], 'MA').match_type, 'exact');
+  });
+
+  it('names at or above the floor still prefix-match as designed', () => {
+    assert.equal(matchOption(['NQ Odds v2.1'], 'NQ Odds Panel').match_type, 'prefix');
+    assert.equal(matchOption(['InsideNite v1.0'], 'InsideNiteLong').match_type, 'prefix');
+  });
+});

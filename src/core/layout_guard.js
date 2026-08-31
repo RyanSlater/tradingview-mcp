@@ -78,7 +78,15 @@ export const LAYOUT_IDENTITY_JS = `
       return out;
     }
     if (typeof api.layoutId === 'function') {
-      try { var v = api.layoutId(); out.api_layout_id = (v === null || v === undefined) ? null : String(v); }
+      try {
+        var v = api.layoutId();
+        var vs = (v === null || v === undefined) ? '' : String(v);
+        // An EMPTY read is UNREADABLE, not an identity (A2 finding OWN-1). The
+        // first cut only nulled null/undefined, so a transient '' became a real
+        // id that disagreed with every slug — and refused every guarded tool.
+        out.api_layout_id = vs.trim() === '' ? null : vs;
+        if (vs.trim() === '') out.errors.push('layoutId returned an empty value');
+      }
       catch (e) { out.errors.push('layoutId: ' + (e && e.message)); }
     } else { out.errors.push('layoutId is not a function on TradingViewApi'); }
     if (typeof api.layoutName === 'function') {
@@ -133,9 +141,14 @@ export function decideLayoutGuard(identity, { expect_layout, tool } = {}) {
   const pin = normalizeExpectation(expect_layout);
   const where = tool ? `${tool}: ` : '';
 
-  const slug = identity?.url_slug ?? null;
-  const apiId = identity?.api_layout_id ?? null;
-  const apiName = identity?.api_layout_name ?? null;
+  // Belt-and-braces against the same class arriving from anywhere else: an
+  // empty or whitespace-only value is an ABSENT identity, never a mismatching
+  // one. Refusing on an empty read would contradict this module's own contract
+  // (refuse only when incoherence can be PROVED) — A2 finding OWN-1.
+  const blankToNull = (v) => (v == null || String(v).trim() === '' ? null : String(v));
+  const slug = blankToNull(identity?.url_slug);
+  const apiId = blankToNull(identity?.api_layout_id);
+  const apiName = blankToNull(identity?.api_layout_name);
   const readErrors = Array.isArray(identity?.errors) ? identity.errors.slice() : [];
 
   const base = {

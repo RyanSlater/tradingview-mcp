@@ -81,7 +81,6 @@ export async function list() {
  * @param {string} layout - Layout code: s, 2h, 2v, 2-1, 1-2, 3h, 3v, 4, 6, 8, etc.
  */
 export async function setLayout({ layout, expect_layout }) {
-  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'pane_set_layout' });
   const code = layout.toLowerCase().replace(/\s+/g, '');
 
   // Map friendly names to codes
@@ -97,6 +96,11 @@ export async function setLayout({ layout, expect_layout }) {
     const available = Object.entries(LAYOUT_NAMES).map(([k, v]) => `  ${k} — ${v}`).join('\n');
     throw new Error(`Unknown layout "${layout}". Available layouts:\n${available}`);
   }
+
+  // Guard AFTER the pure argument checks (review fix, 2026-08-31): a bad
+  // argument must not cost a CDP round-trip, and its clean error must not be
+  // maskable by a connection error.
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'pane_set_layout' });
 
   await evaluateAsync(`${CWC}.setLayout('${resolved}')`);
   await new Promise(r => setTimeout(r, 500));

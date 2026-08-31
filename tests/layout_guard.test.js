@@ -449,3 +449,74 @@ describe('wiring — the refusal record survives the tool boundary', () => {
     }
   });
 });
+
+// ── Agent-2 findings (applied 2026-08-31) ──────────────────────────────────
+describe('decideLayoutGuard — an EMPTY identity is absent, never a mismatch (A2 OWN-1)', () => {
+  it('an empty-string layoutId does NOT refuse valid work', () => {
+    // The first cut only nulled null/undefined, so a transient '' became a real
+    // id that disagreed with every slug and refused all 14 guarded tools.
+    const d = decideLayoutGuard({ url_slug: 'I70S4Hgf', api_layout_id: '', errors: [] }, {});
+    assert.equal(d.ok, true, 'an empty read must not be treated as staleness');
+    assert.notEqual(d.reason, 'stale_layout_identity');
+    assert.equal(d.reason, 'identity_partial');
+    assert.equal(d.checked, false);
+  });
+
+  it('whitespace-only values are absent too, on both sides', () => {
+    for (const id of ['', '   ', '\t', '\n']) {
+      const d = decideLayoutGuard({ url_slug: 'I70S4Hgf', api_layout_id: id, errors: [] }, {});
+      assert.notEqual(d.reason, 'stale_layout_identity', `refused on ${JSON.stringify(id)}`);
+      assert.equal(d.api_layout_id, null);
+    }
+    const d2 = decideLayoutGuard({ url_slug: '  ', api_layout_id: 'I70S4Hgf', errors: [] }, {});
+    assert.equal(d2.url_slug, null);
+    assert.notEqual(d2.reason, 'stale_layout_identity');
+  });
+
+  it('a pin against an empty identity is refused as UNCHECKABLE, not honoured', () => {
+    const d = decideLayoutGuard(
+      { url_slug: '', api_layout_id: '', api_layout_name: '', errors: [] },
+      { expect_layout: 'I70S4Hgf' }
+    );
+    assert.equal(d.ok, false);
+    assert.equal(d.reason, 'pin_uncheckable');
+  });
+
+  it('the in-page payload reports an empty layoutId as null AND names it', () => {
+    mountWindow({ href: 'x', pathname: '/chart/I70S4Hgf/', layoutId: '' });
+    const out = runIdentity();
+    assert.equal(out.api_layout_id, null);
+    assert.ok(out.errors.some((e) => /layoutId returned an empty value/.test(e)), JSON.stringify(out.errors));
+  });
+
+  it('a REAL stale pair is still refused after the empty-value change', () => {
+    const d = decideLayoutGuard({ url_slug: 'aYDzKK7A', api_layout_id: 'I70S4Hgf', errors: [] }, {});
+    assert.equal(d.ok, false);
+    assert.equal(d.reason, 'stale_layout_identity');
+  });
+});
+
+describe('wiring — guard-after-validation covers EVERY guarded function (A2 OWN-3)', () => {
+  const cases = [
+    ['indicators.js', 'toggleVisibility', "entity_id is required"],
+    ['indicators.js', 'setInputs', "entity_id is required"],
+    ['pane.js', 'setLayout', 'Unknown layout'],
+    ['chart.js', 'manageIndicator', 'action must be'],
+    ['chart.js', 'setType', 'Unknown chart type'],
+    ['drawing.js', 'drawShape', 'JSON.parse(overridesRaw)'],
+  ];
+  for (const [file, fn, marker] of cases) {
+    it(`${file} :: ${fn} validates before it pays a CDP round-trip`, () => {
+      const src = read('src', 'core', file);
+      const start = src.indexOf(`export async function ${fn}(`);
+      assert.notEqual(start, -1, `${fn} not found`);
+      const nextExport = src.indexOf('\nexport ', start + 1);
+      const body = src.slice(start, nextExport === -1 ? src.length : nextExport);
+      const at = body.indexOf(marker);
+      const guard = body.indexOf('guardLayoutMutation(');
+      assert.notEqual(at, -1, `validation marker ${marker} missing from ${fn}`);
+      assert.notEqual(guard, -1, `${fn} lost its guard`);
+      assert.ok(at < guard, `${fn}: validation must precede guardLayoutMutation`);
+    });
+  }
+});
