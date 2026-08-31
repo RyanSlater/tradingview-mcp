@@ -3,6 +3,7 @@
  */
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
 import { waitForChartReady } from '../wait.js';
+import { guardLayoutMutation } from './layout_guard.js';
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
 
@@ -28,7 +29,8 @@ export async function getState() {
   return { success: true, ...state };
 }
 
-export async function setSymbol({ symbol }) {
+export async function setSymbol({ symbol, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_set_symbol' });
   await evaluateAsync(`
     (function() {
       var chart = ${CHART_API};
@@ -39,10 +41,11 @@ export async function setSymbol({ symbol }) {
     })()
   `);
   const ready = await waitForChartReady(symbol);
-  return { success: true, symbol, chart_ready: ready };
+  return { success: true, symbol, chart_ready: ready, layout_guard };
 }
 
-export async function setTimeframe({ timeframe }) {
+export async function setTimeframe({ timeframe, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_set_timeframe' });
   await evaluate(`
     (function() {
       var chart = ${CHART_API};
@@ -50,10 +53,10 @@ export async function setTimeframe({ timeframe }) {
     })()
   `);
   const ready = await waitForChartReady(null, timeframe);
-  return { success: true, timeframe, chart_ready: ready };
+  return { success: true, timeframe, chart_ready: ready, layout_guard };
 }
 
-export async function setType({ chart_type }) {
+export async function setType({ chart_type, expect_layout }) {
   const typeMap = {
     'Bars': 0, 'Candles': 1, 'Line': 2, 'Area': 3,
     'Renko': 4, 'Kagi': 5, 'PointAndFigure': 6, 'LineBreak': 7,
@@ -63,13 +66,14 @@ export async function setType({ chart_type }) {
   if (isNaN(typeNum)) {
     throw new Error(`Unknown chart type: ${chart_type}. Use a name (Candles, Line, etc.) or number (0-9).`);
   }
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_set_type' });
   await evaluate(`
     (function() {
       var chart = ${CHART_API};
       chart.setChartType(${typeNum});
     })()
   `);
-  return { success: true, chart_type, type_num: typeNum };
+  return { success: true, chart_type, type_num: typeNum, layout_guard };
 }
 
 // Adds a USER (saved Pine) script via the Indicators dialog UI. createStudy()
@@ -401,9 +405,10 @@ async function pressEscape() {
   } catch { /* dialog may already be closed */ }
 }
 
-export async function manageIndicator({ action, indicator, entity_id, inputs: inputsRaw, settle_timeout_ms }) {
+export async function manageIndicator({ action, indicator, entity_id, inputs: inputsRaw, settle_timeout_ms, expect_layout }) {
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
   const settleTimeoutMs = Number(settle_timeout_ms) > 0 ? Number(settle_timeout_ms) : 30000;
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_manage_indicator' });
 
   if (action === 'add') {
     const inputArr = inputs ? Object.entries(inputs).map(([k, v]) => ({ id: k, value: v })) : [];
@@ -426,7 +431,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
       if (newIds.length > 0) break;
     }
     if (newIds.length > 0) {
-      return { success: true, action: 'add', indicator, method: 'createStudy', entity_id: newIds[0] || null, new_study_count: newIds.length };
+      return { success: true, action: 'add', indicator, method: 'createStudy', entity_id: newIds[0] || null, new_study_count: newIds.length, layout_guard };
     }
 
     // createStudy resolves built-ins only. Check the user's saved Pine
@@ -444,7 +449,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
 
     if (subMatches.length === 1) {
       const scriptName = subMatches[0].name || subMatches[0].title;
-      return addUserScriptViaDialog(scriptName, before, { settleTimeoutMs });
+      return { ...(await addUserScriptViaDialog(scriptName, before, { settleTimeoutMs })), layout_guard };
     }
     if (subMatches.length > 1) {
       return {
@@ -464,7 +469,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
         chart.removeEntity('${entity_id.replace(/'/g, "\\'")}');
       })()
     `);
-    return { success: true, action: 'remove', entity_id };
+    return { success: true, action: 'remove', entity_id, layout_guard };
   } else {
     throw new Error('action must be "add" or "remove"');
   }
@@ -480,7 +485,8 @@ export async function getVisibleRange() {
   return { success: true, visible_range: result.visible_range, bars_range: result.bars_range };
 }
 
-export async function setVisibleRange({ from, to }) {
+export async function setVisibleRange({ from, to, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_set_visible_range' });
   await evaluate(`
     (function() {
       var chart = ${CHART_API};
@@ -506,14 +512,15 @@ export async function setVisibleRange({ from, to }) {
       catch(e) { return { from: 0, to: 0, error: e.message }; }
     })()
   `);
-  return { success: true, requested: { from, to }, actual: actual || { from: 0, to: 0 } };
+  return { success: true, requested: { from, to }, actual: actual || { from: 0, to: 0 }, layout_guard };
 }
 
-export async function scrollToDate({ date }) {
+export async function scrollToDate({ date, expect_layout }) {
   let timestamp;
   if (/^\d+$/.test(date)) timestamp = Number(date);
   else timestamp = Math.floor(new Date(date).getTime() / 1000);
   if (isNaN(timestamp)) throw new Error(`Could not parse date: ${date}. Use ISO format (2024-01-15) or unix timestamp.`);
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_scroll_to_date' });
 
   const resolution = await evaluate(`${CHART_API}.resolution()`);
   let secsPerBar = 60;
@@ -545,7 +552,7 @@ export async function scrollToDate({ date }) {
     })()
   `);
   await new Promise(r => setTimeout(r, 500));
-  return { success: true, date, centered_on: timestamp, resolution, window: { from, to } };
+  return { success: true, date, centered_on: timestamp, resolution, window: { from, to }, layout_guard };
 }
 
 export async function symbolInfo() {

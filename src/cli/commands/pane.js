@@ -10,9 +10,12 @@ register('pane', {
     }],
     ['layout', {
       description: 'Set chart grid layout (s, 2h, 2v, 2x2, 4, 6, 8)',
+      options: {
+      layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
+      },
       handler: (opts, positionals) => {
         if (!positionals[0]) throw new Error('Layout required. Usage: tv pane layout 2x2');
-        return core.setLayout({ layout: positionals[0] });
+        return core.setLayout({ layout: positionals[0], expect_layout: opts.layout });
       },
     }],
     ['focus', {
@@ -24,9 +27,12 @@ register('pane', {
     }],
     ['symbol', {
       description: 'Set symbol on a specific pane',
+      options: {
+      layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
+      },
       handler: (opts, positionals) => {
         if (positionals.length < 2) throw new Error('Usage: tv pane symbol 1 ES1!');
-        return core.setSymbol({ index: positionals[0], symbol: positionals[1] });
+        return core.setSymbol({ index: positionals[0], symbol: positionals[1], expect_layout: opts.layout });
       },
     }],
   ]),

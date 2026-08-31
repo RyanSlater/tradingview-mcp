@@ -9,9 +9,12 @@ register('state', {
 
 register('symbol', {
   description: 'Get or set the chart symbol',
+  options: {
+    layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
+  },
   handler: async (opts, positionals) => {
     const sym = positionals[0];
-    if (sym) return core.setSymbol({ symbol: sym });
+    if (sym) return core.setSymbol({ symbol: sym, expect_layout: opts.layout });
     const state = await core.getState();
     return { success: true, symbol: state.symbol, resolution: state.resolution };
   },
@@ -19,9 +22,12 @@ register('symbol', {
 
 register('timeframe', {
   description: 'Get or set the chart timeframe',
+  options: {
+    layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
+  },
   handler: async (opts, positionals) => {
     const tf = positionals[0];
-    if (tf) return core.setTimeframe({ timeframe: tf });
+    if (tf) return core.setTimeframe({ timeframe: tf, expect_layout: opts.layout });
     const state = await core.getState();
     return { success: true, resolution: state.resolution, symbol: state.symbol };
   },
@@ -29,9 +35,12 @@ register('timeframe', {
 
 register('type', {
   description: 'Get or set the chart type (Candles, Line, etc.)',
+  options: {
+    layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
+  },
   handler: async (opts, positionals) => {
     const ct = positionals[0];
-    if (ct) return core.setType({ chart_type: ct });
+    if (ct) return core.setType({ chart_type: ct, expect_layout: opts.layout });
     const state = await core.getState();
     const typeNames = ['Bars', 'Candles', 'Line', 'Area', 'Renko', 'Kagi', 'PointAndFigure', 'LineBreak', 'HeikinAshi', 'HollowCandles'];
     return { success: true, chart_type: typeNames[state.chartType] || state.chartType, type_num: state.chartType };
@@ -56,18 +65,22 @@ register('range', {
   options: {
     from: { type: 'string', description: 'Start timestamp (unix seconds)' },
     to: { type: 'string', description: 'End timestamp (unix seconds)' },
+    layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
   },
   handler: async (opts) => {
-    if (opts.from && opts.to) return core.setVisibleRange({ from: Number(opts.from), to: Number(opts.to) });
+    if (opts.from && opts.to) return core.setVisibleRange({ from: Number(opts.from), to: Number(opts.to), expect_layout: opts.layout });
     return core.getVisibleRange();
   },
 });
 
 register('scroll', {
   description: 'Scroll the chart to a specific date',
+  options: {
+    layout: { type: 'string', description: 'Pin the expected layout (slug, id or name) - refuses on a mismatch or a stale layout identity' },
+  },
   handler: (opts, positionals) => {
     if (!positionals[0]) throw new Error('Date required. Usage: tv scroll 2025-01-15');
-    return core.scrollToDate({ date: positionals[0] });
+    return core.scrollToDate({ date: positionals[0], expect_layout: opts.layout });
   },
 });
 

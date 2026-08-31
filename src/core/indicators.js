@@ -2,10 +2,12 @@
  * Core indicator settings logic.
  */
 import { evaluate } from '../connection.js';
+import { guardLayoutMutation } from './layout_guard.js';
 
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
 
-export async function setInputs({ entity_id, inputs: inputsRaw }) {
+export async function setInputs({ entity_id, inputs: inputsRaw, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_set_inputs' });
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
   if (!entity_id) throw new Error('entity_id is required. Use chart_get_state to find study IDs.');
   if (!inputs || typeof inputs !== 'object' || Object.keys(inputs).length === 0) {
@@ -101,10 +103,11 @@ export async function setInputs({ entity_id, inputs: inputsRaw }) {
   `);
 
   if (result && result.error) throw new Error(result.error);
-  return { success: true, entity_id, study: identity?.description ?? undefined, updated_inputs: result.updated_inputs };
+  return { success: true, entity_id, study: identity?.description ?? undefined, updated_inputs: result.updated_inputs, layout_guard };
 }
 
-export async function toggleVisibility({ entity_id, visible }) {
+export async function toggleVisibility({ entity_id, visible, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_toggle_visibility' });
   if (!entity_id) throw new Error('entity_id is required. Use chart_get_state to find study IDs.');
   if (typeof visible !== 'boolean') throw new Error('visible must be a boolean (true or false)');
 
@@ -121,5 +124,5 @@ export async function toggleVisibility({ entity_id, visible }) {
   `);
 
   if (result && result.error) throw new Error(result.error);
-  return { success: true, entity_id, visible: result.visible };
+  return { success: true, entity_id, visible: result.visible, layout_guard };
 }

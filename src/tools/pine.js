@@ -36,7 +36,10 @@ export function registerPineTools(server) {
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });
 
-  server.tool('pine_add_to_chart', 'Add/update the current editor buffer on the chart WITHOUT saving — strictly save-free (clicks only "Add to chart"/"Update on chart"; never saves). Those save-free buttons are present in most editor states (including some dirty buffers); when only save-class buttons exist this tool refuses — returning the reason and the editor-linked title — rather than committing a save.', { ...HOST_INPUTS }, async (a) => {
+  server.tool('pine_add_to_chart', 'Add/update the current editor buffer on the chart WITHOUT saving — strictly save-free (clicks only "Add to chart"/"Update on chart"; never saves). Those save-free buttons are present in most editor states (including some dirty buffers); when only save-class buttons exist this tool refuses — returning the reason and the editor-linked title — rather than committing a save.', {
+    ...HOST_INPUTS,
+    expect_layout: z.string().optional().describe('Optional layout PIN — the slug, numeric id, name, or /chart/<slug>/ URL of the layout this call is meant to add the study to. Adding a study is a layout-content mutation, so this tool refuses on a stale layout identity (URL slug vs TradingViewApi.layoutId() disagreement) and, when this pin is supplied, on any layout mismatch. The result carries a layout_guard record.'),
+  }, async (a) => {
     try { return jsonResult(await core.addToChart(a)); }
     catch (err) { return jsonResult({ success: false, error: err.message }, true); }
   });

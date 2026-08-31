@@ -18,6 +18,7 @@
  *     the save target BEFORE saving.
  */
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
+import { guardLayoutMutation } from './layout_guard.js';
 
 // ── Monaco finder (injected into TV page) ──
 // Presentation-aware (A3 fix, 2026-07-15): the Pine editor renders either
@@ -2276,6 +2277,10 @@ export async function smartCompile({ commit = false, ...opts } = {}) {
  * rather than committing a save.
  */
 export async function addToChart(opts = {}) {
+  // pine_add_to_chart renders the buffer as a STUDY on the live chart — a
+  // layout-content mutation, so it carries the same stale-identity guard as
+  // chart_manage_indicator (Ryan ruling 2026-08-12).
+  const layout_guard = await guardLayoutMutation({ expect_layout: opts.expect_layout, tool: 'pine_add_to_chart' });
   const editorReady = await ensurePineEditorOpen();
   if (!editorReady) await throwEditorUnavailable();
 
@@ -2331,6 +2336,7 @@ export async function addToChart(opts = {}) {
     has_errors: arts.errors?.length > 0,
     errors: arts.errors || [],
     study_added: (studiesBefore !== null && arts.studiesAfter !== null) ? arts.studiesAfter > studiesBefore : null,
+    layout_guard,
   };
 }
 

@@ -2,8 +2,10 @@
  * Core drawing logic.
  */
 import { evaluate, getChartApi } from '../connection.js';
+import { guardLayoutMutation } from './layout_guard.js';
 
-export async function drawShape({ shape, point, point2, overrides: overridesRaw, text }) {
+export async function drawShape({ shape, point, point2, overrides: overridesRaw, text, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'draw_shape' });
   const overrides = overridesRaw ? (typeof overridesRaw === 'string' ? JSON.parse(overridesRaw) : overridesRaw) : {};
   const apiPath = await getChartApi();
 
@@ -59,7 +61,7 @@ export async function drawShape({ shape, point, point2, overrides: overridesRaw,
   const after = await evaluate(`${apiPath}.getAllShapes().map(function(s) { return s.id; })`);
   const newId = (after || []).find(id => !(before || []).includes(id)) || null;
   const result = { entity_id: newId };
-  return { success: true, shape, entity_id: result?.entity_id };
+  return { success: true, shape, entity_id: result?.entity_id, layout_guard };
 }
 
 export async function listDrawings() {
@@ -103,7 +105,8 @@ export async function getProperties({ entity_id }) {
   return { success: true, ...result };
 }
 
-export async function removeOne({ entity_id }) {
+export async function removeOne({ entity_id, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'draw_remove_one' });
   const apiPath = await getChartApi();
   const result = await evaluate(`
     (function() {
@@ -121,11 +124,12 @@ export async function removeOne({ entity_id }) {
     })()
   `);
   if (result?.error) throw new Error(result.error);
-  return { success: true, entity_id: result?.entity_id, removed: result?.removed, remaining_shapes: result?.remaining_shapes };
+  return { success: true, entity_id: result?.entity_id, removed: result?.removed, remaining_shapes: result?.remaining_shapes, layout_guard };
 }
 
-export async function clearAll() {
+export async function clearAll({ expect_layout } = {}) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'draw_clear' });
   const apiPath = await getChartApi();
   await evaluate(`${apiPath}.removeAllShapes()`);
-  return { success: true, action: 'all_shapes_removed' };
+  return { success: true, action: 'all_shapes_removed', layout_guard };
 }

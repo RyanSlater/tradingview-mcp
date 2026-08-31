@@ -244,6 +244,7 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 | Tool | What it does |
 |------|-------------|
 | `chart_set_symbol` | Change ticker (BTCUSD, AAPL, ES1!, NYMEX:CL1!) |
+| _layout guard_ | Every layout-MUTATING tool (chart_set_*, chart_manage_indicator, pane_set_*, draw_*, indicator_*, pine_add_to_chart) verifies the URL slug against the in-page `TradingViewApi.layoutId()` **before** acting and refuses on a stale identity; pass the optional `expect_layout` (slug / id / name / `/chart/<slug>/` URL) to also refuse when the live layout is not the one you meant. Results carry a `layout_guard` record. |
 | `chart_set_timeframe` | Change resolution (1, 5, 15, 60, D, W, M) |
 | `chart_set_type` | Change style (Candles, HeikinAshi, Line, Area, Renko) |
 | `chart_manage_indicator` | Add/remove indicators. **Use full names**: "Relative Strength Index" not "RSI" |
@@ -303,7 +304,7 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 | `draw_shape` | Draw horizontal_line, trend_line, rectangle, text |
 | `draw_list` / `draw_remove_one` / `draw_clear` | Manage drawings |
 | `alert_create` / `alert_list` / `alert_delete` | Manage price alerts (`alert_create` applies the requested condition; `alert_delete` deletes by id and verifies by re-listing) |
-| `capture_screenshot` | Screenshot (regions: full, chart, strategy_tester) |
+| `capture_screenshot` | Screenshot (regions: full, chart, strategy_tester). `filename` is reduced to a single safe segment inside `screenshots/` — path separators and `..` are not accepted, and any change is reported as `filename_sanitized` / `requested_filename`. |
 | `batch_run` | Run action across multiple symbols/timeframes |
 | `watchlist_get` / `watchlist_add` | Read/modify watchlist |
 | `layout_list` / `layout_switch` | Manage saved layouts (`layout_switch` navigates in-page — preserves the CDP binding) |

@@ -45,6 +45,40 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 7. `capture_screenshot` → visual confirmation
 
 ### "Change the chart"
+
+> **Layout-identity guard (2026-08-31) — every layout-MUTATING tool self-verifies before it acts.**
+> On 2026-08-11 `TradingViewApi.createNewLayout()` left the URL on the NEW layout slug while the
+> in-page API kept reporting the OLD `layoutId()`/`layoutName()`; the next `renameChart()` +
+> `saveChartToServer()` silently retargeted the PREVIOUS layout and overwrote a live saved one
+> (`Wave3 Paste Test`, slug `I70S4Hgf`) twice. `tab_bind` does NOT refresh those stale values —
+> only a hard location reload does.
+>
+> `chart_set_symbol`, `chart_set_timeframe`, `chart_set_type`, `chart_manage_indicator`,
+> `chart_set_visible_range`, `chart_scroll_to_date`, `pane_set_layout`, `pane_set_symbol`,
+> `draw_shape`, `draw_clear`, `draw_remove_one`, `indicator_set_inputs`,
+> `indicator_toggle_visibility` and `pine_add_to_chart` now read the live identity FIRST and
+> **refuse** when the URL slug and `layoutId()` disagree (`stale_layout_identity`). Each also
+> accepts an optional **`expect_layout`** pin (slug, numeric id, layout name, or `/chart/<slug>/`
+> URL): with it supplied they additionally refuse a `layout_pin_mismatch`, and refuse
+> `pin_uncheckable` when the identity cannot be read at all — a pin that cannot be checked is
+> never reported as honoured.
+>
+> Every result carries a **`layout_guard`** record (`checked`, `coherent`, `reason`, `url_slug`,
+> `api_layout_id`, `api_layout_name`, `expect_layout`, `read_errors`). `checked:false` means the
+> identity could NOT be proven and the call proceeded anyway — disclosed, never a clean pass.
+> A numeric `layoutId()` against an alphanumeric slug is `identity_incomparable`, not staleness
+> (different id spaces; that branch is UNVERIFIED live).
+>
+> `layout_switch` is deliberately NOT guarded — it changes the identity on purpose and is the
+> remedy for a stale one. `pane_focus`, the `replay_*` tools and `watchlist_add` are unguarded
+> because they write no layout content. The full guarded/unguarded lists live in
+> `src/core/layout_guard.js` as exported DATA, and `tests/layout_guard.test.js` asserts the
+> wiring rather than trusting the comment.
+>
+> **Not yet live-verified** (the MCP server was down when this landed): that `layoutId()` returns
+> the slug on the current build, and that a real stale state is caught. See LIVE-VERIFICATION
+> NOTES in `src/core/layout_guard.js`.
+
 - `chart_set_symbol` → switch ticker (e.g., "AAPL", "ES1!", "NYMEX:CL1!")
 - `chart_set_timeframe` → switch resolution (e.g., "1", "5", "15", "60", "D", "W")
 - `chart_set_type` → switch chart style (Candles, HeikinAshi, Line, Area, Renko, etc.)

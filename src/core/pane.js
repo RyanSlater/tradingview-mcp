@@ -3,6 +3,7 @@
  * Controls multi-chart layouts (split panes) in TradingView.
  */
 import { evaluate, evaluateAsync, getClient } from '../connection.js';
+import { guardLayoutMutation } from './layout_guard.js';
 
 const CWC = 'window.TradingViewApi._chartWidgetCollection';
 
@@ -79,7 +80,8 @@ export async function list() {
  * Set the chart layout grid.
  * @param {string} layout - Layout code: s, 2h, 2v, 2-1, 1-2, 3h, 3v, 4, 6, 8, etc.
  */
-export async function setLayout({ layout }) {
+export async function setLayout({ layout, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'pane_set_layout' });
   const code = layout.toLowerCase().replace(/\s+/g, '');
 
   // Map friendly names to codes
@@ -134,7 +136,8 @@ export async function focus({ index }) {
  * Set the symbol on a specific pane by index.
  * Works by focusing the pane, then using the active chart's setSymbol.
  */
-export async function setSymbol({ index, symbol }) {
+export async function setSymbol({ index, symbol, expect_layout }) {
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'pane_set_symbol' });
   const idx = Number(index);
   const escaped = symbol.replace(/'/g, "\\'");
 
@@ -153,5 +156,5 @@ export async function setSymbol({ index, symbol }) {
     })()
   `);
 
-  return { success: true, index: idx, symbol };
+  return { success: true, index: idx, symbol, layout_guard };
 }
