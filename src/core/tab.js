@@ -93,7 +93,12 @@ export async function newTab() {
       return fail({ accelerator_ctrl_t: accErr, window_open_full_slug: 'skipped — current page has no /chart/<slug>/ URL to reuse' });
     }
     try {
-      await evaluate(`window.open('https://www.tradingview.com/chart/${slug}/', '_blank')`);
+      // The slug comes from the page's OWN location, not from a caller, so this
+      // was not reachable — but `[^/?]+` admits a quote, so the containment was
+      // an argument rather than a property. JSON.stringify makes it a property
+      // (A3 finding, 2026-08-31).
+      const chartUrl = `https://www.tradingview.com/chart/${slug}/`;
+      await evaluate(`window.open(${JSON.stringify(chartUrl)}, '_blank')`);
       hit = await findNew(6000);
     } catch (e) {
       return fail({ accelerator_ctrl_t: accErr, window_open_full_slug: `window.open threw: ${e.message}` });

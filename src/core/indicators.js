@@ -125,8 +125,9 @@ export async function toggleVisibility({ entity_id, visible, expect_layout }) {
   const result = await evaluate(`
     (function() {
       var chart = ${CHART_API};
-      var study = chart.getStudyById(${entityLit});
-      if (!study) return { error: 'Study not found: ${escapedId}' };
+      var eid = ${entityLit};
+      var study = chart.getStudyById(eid);
+      if (!study) return { error: 'Study not found: ' + eid };
       study.setVisible(${visible});
       var actualVisible = study.isVisible();
       return { visible: actualVisible };

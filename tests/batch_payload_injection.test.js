@@ -30,6 +30,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { walk, collectTemplates, isChecked } from './helpers/payload_templates.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const read = (...p) => readFileSync(join(__dirname, '..', ...p), 'utf8');
@@ -128,7 +129,33 @@ describe('source guard — batch.js never interpolates a caller value into a JS 
 // sites in chart.js / drawing.js / pane.js / indicators.js / replay.js carrying
 // the same injectable pattern kept the suite green. That is the finding: the
 // guard has to cover the CLASS, not the one file the fix happened to touch.
+//
+// ── A3 re-clearance finding (2026-08-31), and the reason this section was
+// rewritten. The guard that shipped with NEW-1 matched `/'\$\{[^}]*\}'/g`, which
+// only sees a literal that is EXACTLY '${x}'. The very next regression was
+//
+//     if (!study) return { error: 'Study not found: ${escapedId}' };
+//
+// in indicators.js — a literal with a PREFIX inside the quotes. The guard scored
+// zero hits on it. Two changes close that:
+//
+//   1. The pattern is widened to `'…${x}…'` in any position.
+//   2. Widening alone floods the guard with ~20 PROSE matches (an apostrophe in
+//      an English error message pairing with a later quote), so the scan is now
+//      scoped to templates the repo's own payload classifier calls in-page CODE
+//      — the same classifier payload_syntax.test.js uses. Prose is not scanned;
+//      every payload is.
+//
+// The `it('sees the shape…')` case below is the proof, not the argument: it runs
+// the detector over the verbatim pre-fix line and asserts a hit.
 describe('source guard — no caller value reaches a JS literal anywhere in src/core', () => {
+  // A `${…}` whose expression IS JSON.stringify(...) is the sanctioned
+  // containment — that is what every fix in this batch applied — so it is not a
+  // finding. Removed before matching rather than allow-listed, because the
+  // argument text varies per call site and an allow-list would need an entry per
+  // call rather than per decision.
+  const STRIPPED = /\$\{\s*JSON\.stringify\([^{}]*?\)\s*\}/g;
+
   // Interpolations that are provably NOT caller-reachable, each with a reason.
   // A new entry here is a deliberate, reviewable decision — not a silent pass.
   const ALLOWED = {
@@ -139,10 +166,33 @@ describe('source guard — no caller value reaches a JS literal anywhere in src/
       "'${mapKey}'", "'${collectionName}'",
     ],
     'pane.js': [
-      // `resolved` is whitelist-validated against LAYOUT_NAMES immediately
-      // above the call; an unknown code throws before it is interpolated.
+      // `resolved` is whitelist-validated against LAYOUT_NAMES immediately above
+      // the call — an unknown code throws before it is interpolated. That check
+      // is an OWN-property check (2026-08-31): a bare `LAYOUT_NAMES[k]` answered
+      // truthy for every inherited Object.prototype key, so the whitelist this
+      // entry rests on was passable by "constructor" / "toString".
       "'${resolved}'",
+      // `idx` is `Number(index)` — a number or NaN, both of which emit as a bare
+      // numeric token. Nothing string-shaped survives the coercion.
+      "' + ${idx} + '",
     ],
+    'pine.js': [
+      // PINE_FACADE is a module-level constant URL, not an argument.
+      "'${PINE_FACADE}/list/?filter=saved'", "'${PINE_FACADE}/get/'",
+    ],
+  };
+
+  // A single-quoted JS literal, anywhere on the line, containing a substitution.
+  const INJECTION = /'[^'\n]*\$\{[^}]*\}[^'\n]*'/g;
+
+  const findHits = (src) => {
+    const hits = [];
+    for (const t of collectTemplates(src)) {
+      if (!isChecked(src, t)) continue;           // prose is not a payload
+      const scannable = t.source.replace(STRIPPED, 'JSON_STRINGIFY');
+      for (const h of scannable.match(INJECTION) || []) hits.push(h);
+    }
+    return hits;
   };
 
   const files = readdirSync(join(__dirname, '..', 'src', 'core')).filter((f) => f.endsWith('.js'));
@@ -151,12 +201,35 @@ describe('source guard — no caller value reaches a JS literal anywhere in src/
     assert.ok(files.length >= 14, `expected the full core module set, saw ${files.length}`);
   });
 
+  // The guard's own competence test. Without this, a future narrowing of
+  // INJECTION would make every case below pass vacuously — which is exactly the
+  // failure mode being fixed. The subject is the verbatim line that shipped in
+  // 5a7b02b and that the previous guard could not see.
+  it('sees a PREFIXED single-quoted interpolation (the shape the old guard missed)', () => {
+    const fixture = [
+      'const x = await evaluate(`',
+      '  (function() {',
+      '    var study = chart.getStudyById(${entityLit});',
+      "    if (!study) return { error: 'Study not found: ${escapedId}' };",
+      '  })()',
+      '`);',
+    ].join('\n');
+    assert.deepEqual(findHits(fixture), ["'Study not found: ${escapedId}'"]);
+    // And the pattern that shipped with NEW-1 provably could not.
+    assert.deepEqual(fixture.match(/'\$\{[^}]*\}'/g), null,
+      'the pre-2026-08-31 guard pattern must be shown to miss this, or this test proves nothing');
+  });
+
+  it('does not fire on JSON.stringify containment (the sanctioned form)', () => {
+    const fixture = "const x = await evaluate(`api.setSymbol(${JSON.stringify(String(symbol))})`);";
+    assert.deepEqual(findHits(fixture), []);
+  });
+
   for (const file of files) {
     it(`${file} interpolates no caller-supplied value into a JS string literal`, () => {
       const src = read('src', 'core', file);
-      const hits = (src.match(/'\$\{[^}]*\}'/g) || []);
       const allowed = ALLOWED[file] || [];
-      const bad = hits.filter((h) => !allowed.includes(h));
+      const bad = findHits(src).filter((h) => !allowed.includes(h));
       assert.deepEqual(
         bad, [],
         `${file}: single-quoted interpolation(s) ${JSON.stringify(bad)} — use JSON.stringify(String(x)) instead. `
@@ -165,11 +238,19 @@ describe('source guard — no caller value reaches a JS literal anywhere in src/
     });
   }
 
-  it('the escape pattern this replaces is gone from src/core entirely', () => {
-    for (const file of files) {
-      const src = read('src', 'core', file);
-      const lines = src.split('\n').filter((l) => /\.replace\(\/'\/g/.test(l) && !/^\s*\/\//.test(l));
-      assert.deepEqual(lines, [], `${file} still escapes a value by quote-replacement: ${JSON.stringify(lines)}`);
+  // Blocker 1 of the re-clearance is stated over src/ AND scripts/, not src/core
+  // — scripts/pine_pull.js and pine_push.js ship their own in-page snippets.
+  it('the escape pattern this replaces is gone from src/ and scripts/ entirely', () => {
+    const root = join(__dirname, '..');
+    const survivors = [];
+    for (const abs of [...walk(join(root, 'src')), ...walk(join(root, 'scripts'))]) {
+      const src = readFileSync(abs, 'utf8');
+      src.split('\n').forEach((l, i) => {
+        if (/\.replace\(\/'\/g/.test(l) && !/^\s*(\/\/|\*)/.test(l)) {
+          survivors.push(`${abs.replace(/\\/g, '/').split('/tradingview-mcp/')[1]}:${i + 1} — ${l.trim()}`);
+        }
+      });
     }
+    assert.deepEqual(survivors, [], `quote-replacement escapes survive:\n  ${survivors.join('\n  ')}`);
   });
 });

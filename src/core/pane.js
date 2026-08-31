@@ -28,6 +28,11 @@ const LAYOUT_NAMES = {
   '16': '16 charts',
 };
 
+// Own-property lookup. A bare `LAYOUT_NAMES[k]` answers TRUTHY for every
+// inherited Object.prototype key ("constructor", "toString", "valueOf", …),
+// which walks past any whitelist built on it (A3 finding, 2026-08-31).
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
 /**
  * List all panes in the current layout with their symbols and index.
  */
@@ -69,7 +74,7 @@ export async function list() {
   return {
     success: true,
     layout: result.layout,
-    layout_name: LAYOUT_NAMES[result.layout] || result.layout,
+    layout_name: has(LAYOUT_NAMES, result.layout) ? LAYOUT_NAMES[result.layout] : result.layout,
     chart_count: result.chart_count,
     active_index: result.active_index,
     panes: result.panes,
@@ -90,9 +95,15 @@ export async function setLayout({ layout, expect_layout }) {
     '2x2': '4', 'grid': '4', 'quad': '4',
     '3x1': '3h', '1x3': '3v',
   };
-  const resolved = aliases[code] || code;
+  // A3 finding (2026-08-31): `aliases[code]` / `LAYOUT_NAMES[resolved]` were bare
+  // property reads, so an inherited Object.prototype key ("constructor",
+  // "toString", …) answered TRUTHY and walked straight past the whitelist. That
+  // whitelist is the stated reason `'${resolved}'` is an ALLOWED interpolation in
+  // tests/batch_payload_injection.test.js — an own-property check is what makes
+  // that reasoning true rather than nearly true.
+  const resolved = has(aliases, code) ? aliases[code] : code;
 
-  if (!LAYOUT_NAMES[resolved]) {
+  if (!has(LAYOUT_NAMES, resolved)) {
     const available = Object.entries(LAYOUT_NAMES).map(([k, v]) => `  ${k} — ${v}`).join('\n');
     throw new Error(`Unknown layout "${layout}". Available layouts:\n${available}`);
   }
