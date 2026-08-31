@@ -20,12 +20,23 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
     for (const tf of tfs) {
       const combo = { symbol, timeframe: tf };
       try {
-        if (colPath) await evaluate(`${colPath}.setSymbol('${symbol}')`);
-        else if (apiPath) await evaluate(`${apiPath}.setSymbol('${symbol}')`);
+        // CWE-94 (found 2026-08-31 by the Tier-2 review chain over the CWE-22
+        // batch; PRE-EXISTING, not introduced by it). `symbol` and `tf` are
+        // caller-supplied batch_run inputs and were interpolated UNESCAPED into
+        // a JS string literal handed to CDP Runtime.evaluate — a symbol of
+        // `x'); fetch(...); //` closed the literal and ran arbitrary code in the
+        // TradingView renderer. Every sibling call site escapes (chart.js
+        // setSymbol/setTimeframe, manageIndicator); this one never did.
+        // JSON.stringify is used rather than the siblings' .replace(/'/g, ...)
+        // because it escapes backslashes and line terminators too.
+        const symbolLit = JSON.stringify(String(symbol));
+        if (colPath) await evaluate(`${colPath}.setSymbol(${symbolLit})`);
+        else if (apiPath) await evaluate(`${apiPath}.setSymbol(${symbolLit})`);
 
         if (tf) {
-          if (colPath) await evaluate(`${colPath}.setResolution('${tf}')`);
-          else if (apiPath) await evaluate(`${apiPath}.setResolution('${tf}')`);
+          const tfLit = JSON.stringify(String(tf));
+          if (colPath) await evaluate(`${colPath}.setResolution(${tfLit})`);
+          else if (apiPath) await evaluate(`${apiPath}.setResolution(${tfLit})`);
         }
 
         // Review fix (Fable, 2026-07-15): CHECK the readiness result. D6 made
