@@ -4,12 +4,8 @@
 import { evaluate, getClient, getChartApi, getChartCollection } from '../connection.js';
 import { waitForChartReady } from '../wait.js';
 import { getOhlcv } from './data.js';
+import { resolveScreenshotPath, safeSegment, SCREENSHOT_DIR } from './capture.js';
 import { writeFileSync, mkdirSync } from 'fs';
-import { join, dirname } from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const SCREENSHOT_DIR = join(dirname(dirname(__dirname)), 'screenshots');
 
 export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_count }) {
   const tfs = timeframes && timeframes.length > 0 ? timeframes : [null];
@@ -49,8 +45,14 @@ export async function batchRun({ symbols, timeframes, action, delay_ms, ohlcv_co
           const client = await getClient();
           const { data } = await client.Page.captureScreenshot({ format: 'png' });
           const ts = new Date().toISOString().replace(/[:.]/g, '-');
-          const fname = `batch_${symbol}_${tf || 'default'}_${ts}.png`;
-          const filePath = join(SCREENSHOT_DIR, fname);
+          // CWE-22 (2026-08-31): `symbol` and `tf` are caller-supplied and were
+          // interpolated straight into the path — the same escape fixed in
+          // core/capture.js, one level down. Both components are reduced to
+          // inert single segments and the result is containment-checked.
+          const { file_path: filePath } = resolveScreenshotPath({
+            filename: `batch_${safeSegment(symbol, 'symbol')}_${safeSegment(tf || 'default', 'default')}_${ts}`,
+            dir: SCREENSHOT_DIR,
+          });
           writeFileSync(filePath, Buffer.from(data, 'base64'));
           actionResult = { file_path: filePath };
         } else if (action === 'get_ohlcv') {
