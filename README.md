@@ -303,7 +303,7 @@ Read `line.new()`, `label.new()`, `table.new()`, `box.new()` output from any vis
 |------|-------------|
 | `draw_shape` | Draw horizontal_line, trend_line, rectangle, text |
 | `draw_list` / `draw_remove_one` / `draw_clear` | Manage drawings |
-| `alert_create` / `alert_list` / `alert_delete` | Manage price alerts (`alert_create` applies the requested condition; `alert_delete` deletes by id and verifies by re-listing) |
+| `alert_create` / `alert_list` / `alert_delete` | Manage alerts. `alert_create` takes `price` for a price alert (applying the requested `condition`) or `indicator` for an indicator-condition alert (selects the study in the dialog's SOURCE dropdown by shorttitle + version; `study_condition` picks among several alertconditions). `trigger` overrides the dialog default "Only Once", which is a ONE-SHOT — standing alerts need `once_per_bar_close`. Every unmet request cancels the dialog and creates nothing. The indicator path is not yet live-verified. `alert_delete` deletes by id and verifies by re-listing |
 | `capture_screenshot` | Screenshot (regions: full, chart, strategy_tester). `filename` is reduced to a single safe segment inside `screenshots/` — path separators and `..` are not accepted, and any change is reported as `filename_sanitized` / `requested_filename`. |
 | `batch_run` | Run action across multiple symbols/timeframes |
 | `watchlist_get` / `watchlist_add` | Read/modify watchlist |

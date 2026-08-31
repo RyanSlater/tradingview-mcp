@@ -165,7 +165,13 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 - `draw_clear` → remove all
 
 ### "Manage alerts"
-- `alert_create` → set price alert. The `condition` (crossing / greater_than / less_than) is APPLIED to the form's condition dropdown (result reports `condition_applied` + `condition_verified` against the created alert's server-side type); if it can't be applied the dialog is cancelled and NO alert is created. Opens via the internal alerts widget (`_alertsWidgetDialog`) — the header button / Alt+A do not mount the dialog on TV Desktop. `message` is best-effort (the form's message field lives in a sub-section).
+- `alert_create` → set a PRICE alert or an INDICATOR-CONDITION alert.
+  - **Price alert:** pass `price`. The `condition` (crossing / greater_than / less_than) is APPLIED to the form's condition dropdown (result reports `condition_applied` + `condition_verified` against the created alert's server-side type).
+  - **Indicator-condition alert (2026-08-31, L136):** pass `indicator` — the study must already be on the ACTIVE chart, and the dialog's first (SOURCE) dropdown lists it by **SHORTTITLE + version** ("InsideNite v1.0"), which the tool matches from a script name, a shorttitle, or the versioned label; an ambiguous match REFUSES and lists the candidates. The script's `alertcondition` auto-fills when it defines exactly one — name it with `study_condition` when it defines several. `price` is optional on this path and the price gate does not fire when no price was asked for.
+  - **`trigger` is load-bearing:** the dialog default "Only Once" is a **ONE-SHOT** that deactivates after the first fire. A standing daily alert needs `trigger: "once_per_bar_close"`. Other values: `once`, `once_per_bar`, `once_per_minute`, `every_time`, or the exact dialog label.
+  - Every step FAILS SAFE: anything it cannot do cancels the dialog and creates **NO** alert, reporting `visible_options` / `controls_seen` so the failure is diagnosable.
+  - **The indicator path is NOT live-verified** — it was written 2026-08-31 with the tradingview MCP server down, and the SOURCE dropdown's DOM shape is not known to this repo, so the source control is identified STRUCTURALLY (the dropdown-like control preceding the operator one inside the Create dialog). First use is an ATTENDED run: check `alert_list` afterwards and see LIVE-VERIFICATION NOTES in `src/core/alerts.js`.
+  - Opens via the internal alerts widget (`_alertsWidgetDialog`) — the header button / Alt+A do not mount the dialog on TV Desktop. `message` is best-effort (the form's message field lives in a sub-section).
 - `alert_list` → view active alerts (pricealerts REST `list_alerts`)
 - `alert_delete` → delete by `alert_ids` (or `delete_all=true`), VERIFIED by re-listing — an id still present after the call is reported as a failure. Uses `delete_alerts` with a `text/plain` content-type (application/json triggers a rejected CORS preflight)
 
