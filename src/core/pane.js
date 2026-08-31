@@ -112,6 +112,7 @@ export async function setLayout({ layout, expect_layout }) {
     layout_name: LAYOUT_NAMES[resolved],
     chart_count: state.chart_count,
     panes: state.panes,
+    layout_guard,
   };
 }
 
@@ -143,7 +144,11 @@ export async function focus({ index }) {
 export async function setSymbol({ index, symbol, expect_layout }) {
   const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'pane_set_symbol' });
   const idx = Number(index);
-  const escaped = symbol.replace(/'/g, "\\'");
+  // CWE-94 (A3 finding NEW-1, 2026-08-31): a caller-supplied value must never
+  // reach a JS string literal via `.replace(/'/g, ...)` — a caller-supplied
+  // BACKSLASH escapes the escape and closes the literal. JSON.stringify emits
+  // the whole literal and handles quotes, backslashes and line terminators.
+  const symbolLit = JSON.stringify(String(symbol));
 
   // Focus the target pane first
   await focus({ index: idx });
@@ -154,7 +159,7 @@ export async function setSymbol({ index, symbol, expect_layout }) {
     (function() {
       var chart = window.TradingViewApi._activeChartWidgetWV.value();
       return new Promise(function(resolve) {
-        chart.setSymbol('${escaped}', {});
+        chart.setSymbol(${symbolLit}, {});
         setTimeout(resolve, 500);
       });
     })()

@@ -64,8 +64,12 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 > never reported as honoured.
 >
 > Every result carries a **`layout_guard`** record (`checked`, `coherent`, `reason`, `url_slug`,
-> `api_layout_id`, `api_layout_name`, `expect_layout`, `read_errors`). `checked:false` means the
-> identity could NOT be proven and the call proceeded anyway — disclosed, never a clean pass.
+> `api_layout_id`, `api_layout_name`, `expect_layout`, `read_errors`). **`checked` means COHERENCE
+> was proven**: `checked:false` means the identity could NOT be proven and the call proceeded
+> anyway — disclosed with a `message`, never a clean pass. A pinned call adds `pin_checked` and
+> `pin_matched_field` (which of slug / id / name answered the pin); an honoured pin over an
+> unproven identity reports `pin_checked:true` with `checked:false`, because those are two
+> different facts and collapsing them made the opt-in strict mode disclose LESS than the default.
 > A numeric `layoutId()` against an alphanumeric slug is `identity_incomparable`, and a pair
 > differing ONLY in case is `identity_case_mismatch` — neither is treated as staleness (different
 > id spaces / an unobserved casing normalization; both branches are UNVERIFIED live). Everything

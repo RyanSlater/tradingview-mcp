@@ -117,11 +117,15 @@ export async function toggleVisibility({ entity_id, visible, expect_layout }) {
   const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_toggle_visibility' });
   if (typeof visible !== 'boolean') throw new Error('visible must be a boolean (true or false)');
 
-  const escapedId = entity_id.replace(/'/g, "\\'");
+  // CWE-94 (A3 finding NEW-1, 2026-08-31): a caller-supplied value must never
+  // reach a JS string literal via `.replace(/'/g, ...)` — a caller-supplied
+  // BACKSLASH escapes the escape and closes the literal. JSON.stringify emits
+  // the whole literal and handles quotes, backslashes and line terminators.
+  const entityLit = JSON.stringify(String(entity_id));
   const result = await evaluate(`
     (function() {
       var chart = ${CHART_API};
-      var study = chart.getStudyById('${escapedId}');
+      var study = chart.getStudyById(${entityLit});
       if (!study) return { error: 'Study not found: ${escapedId}' };
       study.setVisible(${visible});
       var actualVisible = study.isVisible();

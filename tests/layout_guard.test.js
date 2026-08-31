@@ -295,7 +295,18 @@ describe('wiring — every declared mutator actually calls the guard', () => {
         const nextExport = src.indexOf('\nexport ', start + 1);
         const body = src.slice(start, nextExport === -1 ? src.length : nextExport);
         assert.match(body, /guardLayoutMutation\(/, `${fn} does not call guardLayoutMutation`);
-        assert.match(body, /layout_guard/, `${fn} does not surface a layout_guard record`);
+        // A3 finding NEW-3: the old assertion was `assert.match(body,
+        // /layout_guard/)`, which the ASSIGNMENT `const layout_guard = await
+        // guardLayoutMutation(...)` satisfies on its own. It proved the guard
+        // was CALLED while its failure message claimed the record was
+        // RETURNED — and that gap is exactly how pane_set_layout shipped
+        // computing the record and dropping it, through three review passes.
+        // Strip the assignment, then require the identifier to still appear.
+        const withoutAssignment = body.replace(/const layout_guard = await guardLayoutMutation\([^;]*\);/g, '');
+        assert.match(
+          withoutAssignment, /layout_guard/,
+          `${fn} computes a layout_guard record but never returns it`
+        );
       });
     }
   }
@@ -519,4 +530,42 @@ describe('wiring — guard-after-validation covers EVERY guarded function (A2 OW
       assert.ok(at < guard, `${fn}: validation must precede guardLayoutMutation`);
     });
   }
+});
+
+// ── Agent-3 findings (applied 2026-08-31) ──────────────────────────────────
+describe('decideLayoutGuard — a pin must not disclose LESS than no pin (A3 NEW-5)', () => {
+  const unreadable = { url_slug: null, api_layout_id: null, api_layout_name: 'NQ Daily Feed', errors: [] };
+
+  it('an honoured pin over an UNPROVEN identity does not claim checked:true', () => {
+    const d = decideLayoutGuard(unreadable, { expect_layout: 'NQ Daily Feed' });
+    assert.equal(d.ok, true, 'the pin matched, so the call proceeds');
+    assert.equal(d.checked, false, 'but coherence was never proven');
+    assert.equal(d.pin_checked, true, 'the PIN was checked — that is a separate fact');
+    assert.match(d.message, /NOT/, 'and the unverified state is disclosed, not dropped');
+  });
+
+  it('a pin over a PROVEN identity still reports a clean, message-free pass', () => {
+    const d = decideLayoutGuard(coherent, { expect_layout: 'aYDzKK7A' });
+    assert.equal(d.checked, true);
+    assert.equal(d.pin_checked, true);
+    assert.equal(d.reason, 'pin_ok_coherent');
+    assert.equal(d.message, null);
+  });
+
+  it('the unpinned path is never MORE disclosing than the pinned one', () => {
+    const pinned = decideLayoutGuard(unreadable, { expect_layout: 'NQ Daily Feed' });
+    const unpinned = decideLayoutGuard(unreadable, {});
+    assert.equal(pinned.checked, unpinned.checked, 'checked must mean the same thing on both paths');
+    assert.ok(pinned.message && unpinned.message, 'both must carry a disclosure');
+  });
+
+  it('names WHICH identity field answered the pin (A3 NEW-6)', () => {
+    assert.equal(decideLayoutGuard(coherent, { expect_layout: 'aYDzKK7A' }).pin_matched_field, 'url_slug');
+    assert.equal(decideLayoutGuard(coherent, { expect_layout: 'NQ Daily Feed' }).pin_matched_field, 'api_layout_name');
+    assert.equal(
+      decideLayoutGuard({ url_slug: 'aYDzKK7A', api_layout_id: '200292006', errors: [] }, { expect_layout: '200292006' })
+        .pin_matched_field,
+      'api_layout_id'
+    );
+  });
 });

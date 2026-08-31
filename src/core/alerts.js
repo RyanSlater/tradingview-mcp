@@ -149,8 +149,12 @@ export function matchOption(options, wanted, { exact = false } = {}) {
     // (exact / exact-ignoring-version) run before the floor applies.
     tiers.push(['prefix', (o) => {
       const base = stripVersionSuffix(o).toLowerCase();
-      return wantBase.length >= SUBSTRING_MIN && base.length > 0
-        && (base.startsWith(wantBase) || wantBase.startsWith(base));
+      // BOTH legs are floored (A3 finding NEW-4): flooring only `wantBase` left
+      // the reverse leg unbounded, so a short OPTION label ("EM v1.0") still
+      // matched a long wanted string ("EMA Ribbon") as the sole hit — the same
+      // wrong-study class, inverted.
+      if (wantBase.length < SUBSTRING_MIN || base.length < SUBSTRING_MIN) return false;
+      return base.startsWith(wantBase) || wantBase.startsWith(base);
     }]);
     // Review fix (A1 finding 4, 2026-08-31). The first cut accepted a substring
     // match in EITHER direction with no length floor, so `indicator: "MA"`
@@ -734,6 +738,7 @@ export async function create({ condition, price, message, indicator, study_condi
       price: price ?? null,
       price_set: !!priceSet?.set,
       condition: wantedConditionRaw || '(dialog default)',
+      condition_kind: wantedConditionRaw ? (isStudyCondition ? 'study_alertcondition' : 'price_operator') : null,
       condition_applied: wantedConditionRaw ? conditionApplied : null,
       indicator: indicator || null,
       indicator_applied: indicator ? indicatorApplied : null,

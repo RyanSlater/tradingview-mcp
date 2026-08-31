@@ -12,15 +12,22 @@
  * closed the literal and ran arbitrary JavaScript in the TradingView Electron
  * renderer with the user's logged-in session.
  *
- * Every sibling call site already escaped (`src/core/chart.js` setSymbol /
- * setTimeframe / manageIndicator use `.replace(/'/g, "\\'")`); this one never
- * did. The fix uses `JSON.stringify`, which is strictly stronger than the
- * sibling pattern: it escapes backslashes and line terminators too, so
- * `x\\'); …` and a payload containing U+2028 cannot break out either.
+ * CORRECTION (Agent 3, same chain). The first version of this header — and the
+ * commit message that shipped it — said "every sibling call site already
+ * escaped". That was literally true and materially false. The siblings escaped
+ * with `.replace(/'/g, "\\'")`, which THIS FILE proves is defeated by a
+ * caller-supplied backslash, and there were eleven such sites across chart.js,
+ * drawing.js, pane.js, indicators.js and replay.js. The all-clear was wrong,
+ * and it is what let them ship for another commit.
+ *
+ * All of them now use `JSON.stringify`, which escapes quotes, backslashes and
+ * line terminators. The source guard at the bottom of this file covers every
+ * file in `src/core` rather than `batch.js` alone: a guard scoped to the one
+ * file a fix happened to touch cannot catch the class the fix belongs to.
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -113,5 +120,56 @@ describe('source guard — batch.js never interpolates a caller value into a JS 
     // Catches the whole family, not just the two known sites.
     const bad = src.match(/'\$\{[A-Za-z_$][\w$]*\}'/g) || [];
     assert.deepEqual(bad, [], `unescaped interpolations remain: ${JSON.stringify(bad)}`);
+  });
+});
+
+// ── Agent-3 finding NEW-1 (applied 2026-08-31) ─────────────────────────────
+// The first cut of this suite source-guarded `batch.js` ALONE, so six sibling
+// sites in chart.js / drawing.js / pane.js / indicators.js / replay.js carrying
+// the same injectable pattern kept the suite green. That is the finding: the
+// guard has to cover the CLASS, not the one file the fix happened to touch.
+describe('source guard — no caller value reaches a JS literal anywhere in src/core', () => {
+  // Interpolations that are provably NOT caller-reachable, each with a reason.
+  // A new entry here is a deliberate, reviewable decision — not a silent pass.
+  const ALLOWED = {
+    'data.js': [
+      // buildGraphicsJS is only ever called with hard-coded literals
+      // ('dwglines'/'lines', 'dwglabels'/'labels', 'dwgtablecells'/'tableCells',
+      // 'dwgboxes'/'boxes') — verified at data.js:493,519,540,568.
+      "'${mapKey}'", "'${collectionName}'",
+    ],
+    'pane.js': [
+      // `resolved` is whitelist-validated against LAYOUT_NAMES immediately
+      // above the call; an unknown code throws before it is interpolated.
+      "'${resolved}'",
+    ],
+  };
+
+  const files = readdirSync(join(__dirname, '..', 'src', 'core')).filter((f) => f.endsWith('.js'));
+
+  it('covers every file in src/core (the guard must not silently shrink)', () => {
+    assert.ok(files.length >= 14, `expected the full core module set, saw ${files.length}`);
+  });
+
+  for (const file of files) {
+    it(`${file} interpolates no caller-supplied value into a JS string literal`, () => {
+      const src = read('src', 'core', file);
+      const hits = (src.match(/'\$\{[^}]*\}'/g) || []);
+      const allowed = ALLOWED[file] || [];
+      const bad = hits.filter((h) => !allowed.includes(h));
+      assert.deepEqual(
+        bad, [],
+        `${file}: single-quoted interpolation(s) ${JSON.stringify(bad)} — use JSON.stringify(String(x)) instead. `
+        + 'A .replace(/\'/g) escape is NOT sufficient: a caller-supplied backslash escapes the escape.'
+      );
+    });
+  }
+
+  it('the escape pattern this replaces is gone from src/core entirely', () => {
+    for (const file of files) {
+      const src = read('src', 'core', file);
+      const lines = src.split('\n').filter((l) => /\.replace\(\/'\/g/.test(l) && !/^\s*\/\//.test(l));
+      assert.deepEqual(lines, [], `${file} still escapes a value by quote-replacement: ${JSON.stringify(lines)}`);
+    }
   });
 });

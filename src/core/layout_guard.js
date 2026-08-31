@@ -207,6 +207,11 @@ export function decideLayoutGuard(identity, { expect_layout, tool } = {}) {
 
   // ── 2. The caller's pin ───────────────────────────────────────────────────
   if (pin != null) {
+    // The pin is matched against a DISJUNCTION of the three readable identity
+    // fields (A3 finding NEW-6). A same-id-space disagreement has already been
+    // refused above, so the residual window is the incomparable/partial
+    // branches, where a pin can be honoured by a value that is itself stale.
+    // `pin_matched_field` names WHICH one answered so a caller can see it.
     const candidates = [slug, apiId, apiName].filter((v) => v != null);
     if (candidates.length === 0) {
       return {
@@ -217,7 +222,9 @@ export function decideLayoutGuard(identity, { expect_layout, tool } = {}) {
           + 'not be reported as honoured. Run tv_health_check, or drop expect_layout to proceed unpinned.',
       };
     }
-    const hit = candidates.some((v) => String(v).toLowerCase() === pin.toLowerCase());
+    const matchedField = [['url_slug', slug], ['api_layout_id', apiId], ['api_layout_name', apiName]]
+      .find(([, v]) => v != null && String(v).toLowerCase() === pin.toLowerCase());
+    const hit = !!matchedField;
     if (!hit) {
       return {
         ...base, ok: false, checked: true, coherent, reason: 'layout_pin_mismatch',
@@ -227,7 +234,27 @@ export function decideLayoutGuard(identity, { expect_layout, tool } = {}) {
           + 'Switch with layout_switch first, or correct expect_layout.',
       };
     }
-    return { ...base, ok: true, checked: true, coherent, reason: coherent === true ? 'pin_ok_coherent' : `pin_ok_${reason}` };
+    // A3 finding NEW-5: this used to return checked:true with no message even
+    // when coherence was never established — so the OPT-IN fail-closed mode
+    // disclosed LESS than the unpinned path, contradicting this module's own
+    // contract ("it never reports a clean pass it did not earn"). `checked` now
+    // tracks whether COHERENCE was proven; the pin's own result is carried
+    // separately as `pin_checked`, and the unverified message is carried
+    // through instead of being dropped.
+    const pinProven = coherent === true;
+    return {
+      ...base,
+      ok: true,
+      checked: pinProven,
+      pin_checked: true,
+      coherent,
+      reason: pinProven ? 'pin_ok_coherent' : `pin_ok_${reason}`,
+      pin_matched_field: matchedField ? matchedField[0] : null,
+      message: pinProven ? null
+        : `${where}the pin "${pin}" matched what could be READ, but the layout identity itself was NOT `
+          + `verified (${reason}${readErrors.length ? `: ${readErrors.join('; ')}` : ''}). `
+          + 'Treat this as an honoured pin over an unproven identity, not as a clean pass.',
+    };
   }
 
   // ── 3. Unpinned ───────────────────────────────────────────────────────────

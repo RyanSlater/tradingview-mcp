@@ -15,7 +15,9 @@ export async function start({ date } = {}) {
   await evaluate(`${rp}.showReplayToolbar()`);
   await new Promise(r => setTimeout(r, 500));
 
-  if (date) await evaluate(`${rp}.selectDate(new Date('${date}'))`);
+  // CWE-94 (A3 NEW-1): `date` is a caller-supplied string and was interpolated
+  // into a JS literal unescaped.
+  if (date) await evaluate(`${rp}.selectDate(new Date(${JSON.stringify(String(date))}))`);
   else await evaluate(`${rp}.selectFirstAvailableDate()`);
   await new Promise(r => setTimeout(r, 1000));
 

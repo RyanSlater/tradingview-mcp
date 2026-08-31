@@ -48,14 +48,14 @@ export async function drawShape({ shape, point, point2, overrides: overridesRaw,
     await evaluate(`
       ${apiPath}.createMultipointShape(
         [{ time: ${point.time}, price: ${point.price} }, { time: ${point2.time}, price: ${point2.price} }],
-        { shape: '${shape}', overrides: ${overridesStr}, text: ${textStr} }
+        { shape: ${JSON.stringify(String(shape))}, overrides: ${overridesStr}, text: ${textStr} }
       )
     `);
   } else {
     await evaluate(`
       ${apiPath}.createShape(
         { time: ${point.time}, price: ${point.price} },
-        { shape: '${shape}', overrides: ${overridesStr}, text: ${textStr} }
+        { shape: ${JSON.stringify(String(shape))}, overrides: ${overridesStr}, text: ${textStr} }
       )
     `);
   }
@@ -84,7 +84,7 @@ export async function getProperties({ entity_id }) {
   const result = await evaluate(`
     (function() {
       var api = ${apiPath};
-      var eid = '${entity_id}';
+      var eid = ${JSON.stringify(String(entity_id))};
       var props = { entity_id: eid };
       var shape = api.getShapeById(eid);
       if (!shape) return { error: 'Shape not found: ' + eid };
@@ -114,7 +114,7 @@ export async function removeOne({ entity_id, expect_layout }) {
   const result = await evaluate(`
     (function() {
       var api = ${apiPath};
-      var eid = '${entity_id}';
+      var eid = ${JSON.stringify(String(entity_id))};
       var before = api.getAllShapes();
       var found = false;
       for (var i = 0; i < before.length; i++) { if (before[i].id === eid) { found = true; break; } }

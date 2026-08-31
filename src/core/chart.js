@@ -30,12 +30,17 @@ export async function getState() {
 }
 
 export async function setSymbol({ symbol, expect_layout }) {
+  // CWE-94 (A3 finding NEW-1, 2026-08-31): a caller-supplied value must never
+  // reach a JS string literal via `.replace(/'/g, ...)` — a caller-supplied
+  // BACKSLASH escapes the escape and closes the literal. JSON.stringify emits
+  // the whole literal and handles quotes, backslashes and line terminators.
+  const symbolLit = JSON.stringify(String(symbol));
   const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_set_symbol' });
   await evaluateAsync(`
     (function() {
       var chart = ${CHART_API};
       return new Promise(function(resolve) {
-        chart.setSymbol('${symbol.replace(/'/g, "\\'")}', {});
+        chart.setSymbol(${symbolLit}, {});
         setTimeout(resolve, 500);
       });
     })()
@@ -45,11 +50,12 @@ export async function setSymbol({ symbol, expect_layout }) {
 }
 
 export async function setTimeframe({ timeframe, expect_layout }) {
+  const tfLit = JSON.stringify(String(timeframe));
   const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_set_timeframe' });
   await evaluate(`
     (function() {
       var chart = ${CHART_API};
-      chart.setResolution('${timeframe.replace(/'/g, "\\'")}', {});
+      chart.setResolution(${tfLit}, {});
     })()
   `);
   const ready = await waitForChartReady(null, timeframe);
@@ -425,7 +431,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
     await evaluate(`
       (function() {
         var chart = ${CHART_API};
-        chart.createStudy('${indicator.replace(/'/g, "\\'")}', false, false, ${JSON.stringify(inputArr)});
+        chart.createStudy(${JSON.stringify(String(indicator))}, false, false, ${JSON.stringify(inputArr)});
       })()
     `);
     // createStudy lands ASYNC. Poll for the new study instead of a single fixed
@@ -474,7 +480,7 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
     await evaluate(`
       (function() {
         var chart = ${CHART_API};
-        chart.removeEntity('${entity_id.replace(/'/g, "\\'")}');
+        chart.removeEntity(${JSON.stringify(String(entity_id))});
       })()
     `);
     return { success: true, action: 'remove', entity_id, layout_guard };

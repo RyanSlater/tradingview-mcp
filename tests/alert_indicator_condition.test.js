@@ -579,3 +579,29 @@ describe('matchOption — the length floor binds the PREFIX tier too (A2 OWN-4)'
     assert.equal(matchOption(['InsideNite v1.0'], 'InsideNiteLong').match_type, 'prefix');
   });
 });
+
+// ── Agent-3 findings (applied 2026-08-31) ──────────────────────────────────
+describe('matchOption — the floor binds BOTH prefix legs (A3 NEW-4)', () => {
+  it('a SHORT option label no longer matches a long wanted string', () => {
+    // The inverted "MA inside EMA" class: flooring only the caller's string
+    // left `wantBase.startsWith(base)` unbounded, so a 2-char option won.
+    assert.equal(matchOption(['EM v1.0'], 'EMA Ribbon').index, -1);
+    assert.equal(matchOption(['NQ'], 'NQ Odds Panel').index, -1);
+  });
+
+  it('both legs still work at or above the floor', () => {
+    assert.equal(matchOption(['NQ Odds v2.1'], 'NQ Odds Panel').match_type, 'prefix');
+    assert.equal(matchOption(['InsideNiteLong v1.0'], 'InsideNite').match_type, 'prefix');
+  });
+
+  it('an exact short name is still reachable — the floor gates only the loose tiers', () => {
+    assert.equal(matchOption(['NQ', 'NQ Odds v2.1'], 'NQ').match_type, 'exact');
+  });
+
+  it('condition_kind is present on the FAILURE return too (A3 NEW-7)', () => {
+    const src = read('src', 'core', 'alerts.js');
+    const createBody = src.slice(src.indexOf('export async function create'), src.indexOf('export async function list'));
+    const kinds = (createBody.match(/condition_kind:/g) || []).length;
+    assert.equal(kinds, 2, 'both the success and the failure return must disambiguate the condition key');
+  });
+});
