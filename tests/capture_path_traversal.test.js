@@ -274,3 +274,41 @@ describe('source guard — no caller-supplied value reaches a path join unsaniti
     assert.ok(/safeSegment\(\s*tf\b/.test(src), 'timeframe is caller-supplied and must be sanitized');
   });
 });
+
+// ── Review-chain fixes (Tier-2, applied 2026-08-31) ────────────────────────
+describe('safeSegment — Unicode hardening from the review', () => {
+  it('strips BIDI overrides that spoof the rendered filename', () => {
+    // U+202E RIGHT-TO-LEFT OVERRIDE renders "<RLO>gnp.exe" as "exe.png".
+    const RLO = String.fromCharCode(0x202e);
+    const out = safeSegment(RLO + 'gnp.exe');
+    assert.ok(!out.includes(RLO), 'RLO survived sanitization');
+    assert.equal(out, 'gnp.exe');
+  });
+
+  it('strips the rest of the BIDI/format family and the BOM', () => {
+    for (const cp of [0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x2066, 0x2069, 0x061c, 0xfeff]) {
+      const ch = String.fromCodePoint(cp);
+      assert.equal(safeSegment('a' + ch + 'b'), 'ab', `U+${cp.toString(16)} survived`);
+    }
+  });
+
+  it('strips C1 controls as well as C0', () => {
+    assert.equal(safeSegment('a' + String.fromCharCode(0x85) + 'b'), 'ab');
+  });
+
+  it('keeps ordinary non-ASCII text', () => {
+    assert.equal(safeSegment('日本語-chart'), '日本語-chart');
+    assert.equal(safeSegment('café'), 'café');
+  });
+
+  it('truncates by CODE POINT, never splitting a surrogate pair', () => {
+    // 200 astral code points = 400 UTF-16 units; a code-unit slice at 120 would
+    // land mid-pair and leave a lone surrogate.
+    const out = safeSegment('\u{1F600}'.repeat(200));
+    assert.equal(Array.from(out).length, 120);
+    for (const ch of out) {
+      const cp = ch.codePointAt(0);
+      assert.ok(!(cp >= 0xd800 && cp <= 0xdfff), 'unpaired surrogate in the result');
+    }
+  });
+});

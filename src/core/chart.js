@@ -408,6 +408,15 @@ async function pressEscape() {
 export async function manageIndicator({ action, indicator, entity_id, inputs: inputsRaw, settle_timeout_ms, expect_layout }) {
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
   const settleTimeoutMs = Number(settle_timeout_ms) > 0 ? Number(settle_timeout_ms) : 30000;
+  // Argument validation BEFORE the guard's CDP round-trip (review fix,
+  // 2026-08-31). These two throws used to live inside the action branches,
+  // below the guard; a bad argument then cost a round-trip and its clean error
+  // could be masked by a connection error.
+  if (action !== 'add' && action !== 'remove') throw new Error('action must be "add" or "remove"');
+  if (action === 'remove' && !entity_id) throw new Error('entity_id required for remove action. Use chart_get_state to find study IDs.');
+  // Guard AFTER the pure argument checks (review fix, 2026-08-31): a bad
+  // argument must not cost a CDP round-trip, and its clean error must not be
+  // maskable by a connection error.
   const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'chart_manage_indicator' });
 
   if (action === 'add') {
@@ -453,16 +462,15 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
     }
     if (subMatches.length > 1) {
       return {
-        success: false, action: 'add', indicator,
+        success: false, action: 'add', indicator, layout_guard,
         error: `No built-in study matched, and ${subMatches.length} saved user scripts match "${indicator}" (by name or title): ${JSON.stringify(subMatches.map(s => s.name || s.title))}. Re-run with the exact, unique script name.`,
       };
     }
     return {
-      success: false, action: 'add', indicator, new_study_count: 0,
+      success: false, action: 'add', indicator, new_study_count: 0, layout_guard,
       error: `No study appeared. "${indicator}" matched no built-in (createStudy needs FULL names, e.g. "Relative Strength Index" not "RSI") and no saved user script (pine_list_scripts shows what exists).`,
     };
-  } else if (action === 'remove') {
-    if (!entity_id) throw new Error('entity_id required for remove action. Use chart_get_state to find study IDs.');
+  } else {
     await evaluate(`
       (function() {
         var chart = ${CHART_API};
@@ -470,8 +478,6 @@ export async function manageIndicator({ action, indicator, entity_id, inputs: in
       })()
     `);
     return { success: true, action: 'remove', entity_id, layout_guard };
-  } else {
-    throw new Error('action must be "add" or "remove"');
   }
 }
 

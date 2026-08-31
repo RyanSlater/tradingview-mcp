@@ -7,12 +7,15 @@ import { guardLayoutMutation } from './layout_guard.js';
 const CHART_API = 'window.TradingViewApi._activeChartWidgetWV.value()';
 
 export async function setInputs({ entity_id, inputs: inputsRaw, expect_layout }) {
-  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_set_inputs' });
   const inputs = inputsRaw ? (typeof inputsRaw === 'string' ? JSON.parse(inputsRaw) : inputsRaw) : undefined;
   if (!entity_id) throw new Error('entity_id is required. Use chart_get_state to find study IDs.');
   if (!inputs || typeof inputs !== 'object' || Object.keys(inputs).length === 0) {
     throw new Error('inputs must be a non-empty object, e.g. { length: 50 }');
   }
+  // Guard AFTER the pure argument checks (review fix, 2026-08-31): a bad
+  // argument must not cost a CDP round-trip, and its clean error must not be
+  // maskable by a connection error.
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'indicator_set_inputs' });
 
   const escapedId = JSON.stringify(entity_id);
   const inputsJson = JSON.stringify(inputs);

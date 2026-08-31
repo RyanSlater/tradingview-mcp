@@ -470,3 +470,62 @@ describe('contract', () => {
     assert.match(src, /NOT yet verified against a live TradingView/);
   });
 });
+
+// ── Review-chain fixes (Tier-2 A1 findings 4 + 7, applied 2026-08-31) ──────
+describe('matchOption — the substring tier after the review', () => {
+  it('a two-letter abbreviation no longer selects a longer unrelated study', () => {
+    // A1 finding 4: "MA" against a chart holding only "EMA v1.0" used to yield
+    // exactly one substring hit — no ambiguity refusal — and silently created
+    // the alert on the WRONG study.
+    const m = matchOption(['EMA v1.0'], 'MA');
+    assert.equal(m.index, -1, 'must not match EMA for MA');
+    assert.equal(m.matched, null);
+  });
+
+  it('still matches a real word fragment at or above the length floor', () => {
+    const m = matchOption(['NQ1!', 'NQ Odds v2.1', 'Volume'], 'Odds');
+    assert.equal(m.matched, 'NQ Odds v2.1');
+    assert.equal(m.match_type, 'substring');
+  });
+
+  it('reverse containment is gone — an option buried INSIDE the wanted string no longer matches', () => {
+    // Old behaviour: `wantBase.includes(base)` made option "Nite" match wanted
+    // "InsideNiteX". That direction is not a prefix relation and is not a
+    // shorttitle relation — it was pure noise, and it is gone.
+    const m = matchOption(['Nite'], 'InsideNiteX');
+    assert.equal(m.index, -1);
+    // The PREFIX tier is deliberately still bidirectional: that is what makes a
+    // shorttitle usable ("NQ Odds Panel" -> "NQ Odds v2.1").
+    assert.equal(matchOption(['NQ Odds v2.1'], 'NQ Odds Panel').match_type, 'prefix');
+  });
+
+  it('the exact and version tiers are untouched by the floor', () => {
+    assert.equal(matchOption(['InsideNite v1.0'], 'InsideNite v1.0').match_type, 'exact');
+    assert.equal(matchOption(['InsideNite v1.0'], 'InsideNite').match_type, 'exact_ignoring_version');
+    // A short name that matches EXACTLY is still fine — the floor only gates
+    // the arbitrary-infix tier.
+    assert.equal(matchOption(['MA v1.0', 'EMA v1.0'], 'MA').match_type, 'exact_ignoring_version');
+  });
+});
+
+describe('create() — review fixes', () => {
+  const src = read('src', 'core', 'alerts.js');
+  const createBody = src.slice(src.indexOf('export async function create'), src.indexOf('export async function list'));
+
+  it('every dropdown re-locate is checked, and a lost form is reported there', () => {
+    const relocates = (createBody.match(/formReady = await evaluate\(LOCATE_CREATE_FORM\);/g) || []).length;
+    const checks = (createBody.match(/await assertFormStillThere\(/g) || []).length;
+    assert.equal(relocates, 4, 'initial locate + 3 re-locates');
+    assert.equal(checks, 3, 'each RE-locate is checked');
+    assert.match(src, /async function assertFormStillThere/);
+    const helper = src.slice(src.indexOf('async function assertFormStillThere'));
+    assert.match(helper.slice(0, 500), /cancelAlertDialog\(\)/, 'a lost form cancels the dialog');
+    assert.match(helper.slice(0, 500), /NO alert created/);
+  });
+
+  it('condition_kind disambiguates the overloaded condition key', () => {
+    assert.match(createBody, /condition_kind:/);
+    assert.match(createBody, /study_alertcondition/);
+    assert.match(createBody, /price_operator/);
+  });
+});

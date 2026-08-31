@@ -41,7 +41,7 @@ export function registerPineTools(server) {
     expect_layout: z.string().optional().describe('Optional layout PIN — the slug, numeric id, name, or /chart/<slug>/ URL of the layout this call is meant to add the study to. Adding a study is a layout-content mutation, so this tool refuses on a stale layout identity (URL slug vs TradingViewApi.layoutId() disagreement) and, when this pin is supplied, on any layout mismatch. The result carries a layout_guard record.'),
   }, async (a) => {
     try { return jsonResult(await core.addToChart(a)); }
-    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    catch (err) { return jsonResult({ success: false, error: err.message, ...(err.layout_guard ? { layout_guard: err.layout_guard } : {}) }, true); }
   });
 
   server.tool('pine_get_errors', 'Get Pine Script compilation errors from Monaco markers', { ...HOST_INPUTS }, async (a) => {

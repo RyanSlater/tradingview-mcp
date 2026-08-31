@@ -13,7 +13,7 @@ export function registerPaneTools(server) {
     expect_layout: z.string().optional().describe('Optional layout PIN. The slug (e.g. "aYDzKK7A"), numeric id, name, or /chart/<slug>/ URL of the layout this call is meant to act on. Supplied, the tool REFUSES if the live layout is not that one, or if the live layout identity cannot be read at all. Regardless of this input, the tool always refuses when the URL slug and the in-page TradingViewApi.layoutId() DISAGREE (stale layout identity after createNewLayout - the state that silently overwrote a live saved layout on 2026-08-11). Every result carries a layout_guard record.'),
   }, async ({ layout, expect_layout }) => {
     try { return jsonResult(await core.setLayout({ layout, expect_layout })); }
-    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    catch (err) { return jsonResult({ success: false, error: err.message, ...(err.layout_guard ? { layout_guard: err.layout_guard } : {}) }, true); }
   });
 
   server.tool('pane_focus', 'Focus a specific chart pane by index (0-based)', {
@@ -29,6 +29,6 @@ export function registerPaneTools(server) {
     expect_layout: z.string().optional().describe('Optional layout PIN. The slug (e.g. "aYDzKK7A"), numeric id, name, or /chart/<slug>/ URL of the layout this call is meant to act on. Supplied, the tool REFUSES if the live layout is not that one, or if the live layout identity cannot be read at all. Regardless of this input, the tool always refuses when the URL slug and the in-page TradingViewApi.layoutId() DISAGREE (stale layout identity after createNewLayout - the state that silently overwrote a live saved layout on 2026-08-11). Every result carries a layout_guard record.'),
   }, async ({ index, symbol, expect_layout }) => {
     try { return jsonResult(await core.setSymbol({ index, symbol, expect_layout })); }
-    catch (err) { return jsonResult({ success: false, error: err.message }, true); }
+    catch (err) { return jsonResult({ success: false, error: err.message, ...(err.layout_guard ? { layout_guard: err.layout_guard } : {}) }, true); }
   });
 }

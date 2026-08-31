@@ -5,8 +5,11 @@ import { evaluate, getChartApi } from '../connection.js';
 import { guardLayoutMutation } from './layout_guard.js';
 
 export async function drawShape({ shape, point, point2, overrides: overridesRaw, text, expect_layout }) {
-  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'draw_shape' });
   const overrides = overridesRaw ? (typeof overridesRaw === 'string' ? JSON.parse(overridesRaw) : overridesRaw) : {};
+  // Guard AFTER the pure argument checks (review fix, 2026-08-31): a bad
+  // argument must not cost a CDP round-trip, and its clean error must not be
+  // maskable by a connection error.
+  const layout_guard = await guardLayoutMutation({ expect_layout, tool: 'draw_shape' });
   const apiPath = await getChartApi();
 
   // G2 fix (2026-07-15): horizontal_line only needs a price — when time is

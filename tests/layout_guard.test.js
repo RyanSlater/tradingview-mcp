@@ -353,3 +353,99 @@ describe('wiring — every declared mutator actually calls the guard', () => {
     assert.ok(!/guardLayoutMutation\(/.test(body), 'layoutSwitch must not pre-guard the navigation that repairs staleness');
   });
 });
+
+// ── Review-chain fixes (Tier-2 A1 findings 2 + 3, applied 2026-08-31) ───────
+describe('decideLayoutGuard — the coherence classification after the review', () => {
+  it('a case-ONLY difference proceeds-and-discloses instead of refusing valid work', () => {
+    // A1 finding 2: the first cut compared slug/layoutId case-SENSITIVELY while
+    // the pin path compared case-insensitively. A casing normalization anywhere
+    // in the stack would have refused every mutation in a valid session.
+    const d = decideLayoutGuard(
+      { url_slug: 'aYDzKK7A', api_layout_id: 'aydzkk7a', api_layout_name: 'NQ Daily Feed', errors: [] },
+      { tool: 'chart_set_symbol' }
+    );
+    assert.equal(d.ok, true, 'must NOT refuse a case-only difference');
+    assert.equal(d.reason, 'identity_case_mismatch');
+    assert.equal(d.checked, false, 'and must not claim it verified anything');
+    assert.match(d.message, /NOT verified/);
+  });
+
+  it('a stale pair OUTSIDE the old slug-shape window is now refused', () => {
+    // A1 finding 3: the refusal used to require BOTH sides to match
+    // /^[A-Za-z0-9_-]{6,16}$/, a regex calibrated off one observed slug — so a
+    // real stale pair with a short or unusual slug silently PROCEEDED.
+    for (const [slug, apiId] of [
+      ['abc', 'xyz'],                                   // shorter than 6
+      ['a-very-long-layout-slug-value', 'I70S4Hgf'],    // longer than 16
+      ['aYDz.KK7A', 'I70S4Hgf'],                        // char outside the class
+      ['aYDzKK7A', 'I70S4Hgf'],                         // the originally-covered case
+    ]) {
+      const d = decideLayoutGuard({ url_slug: slug, api_layout_id: apiId, errors: [] }, {});
+      assert.equal(d.ok, false, `must refuse ${slug} vs ${apiId}`);
+      assert.equal(d.reason, 'stale_layout_identity');
+      assert.equal(d.coherent, false);
+    }
+  });
+
+  it('two DIFFERENT numeric ids are the same id space, so a disagreement is staleness', () => {
+    const d = decideLayoutGuard({ url_slug: '200292006', api_layout_id: '199111222', errors: [] }, {});
+    assert.equal(d.ok, false);
+    assert.equal(d.reason, 'stale_layout_identity');
+  });
+
+  it('the numeric-vs-slug escape hatch still proceeds (it is the UNVERIFIED branch)', () => {
+    const d = decideLayoutGuard({ url_slug: 'aYDzKK7A', api_layout_id: '200292006', errors: [] }, {});
+    assert.equal(d.ok, true);
+    assert.equal(d.reason, 'identity_incomparable');
+  });
+
+  it('the slug-shape regex is gone from the module', () => {
+    const src = read('src', 'core', 'layout_guard.js');
+    assert.ok(!/SLUG_SHAPE/.test(src), 'SLUG_SHAPE gated the refusal and was removed');
+  });
+});
+
+describe('wiring — the refusal record survives the tool boundary', () => {
+  it('every guarded tool re-attaches err.layout_guard in its catch arm', () => {
+    for (const [file, count] of [
+      ['chart.js', 6], ['pane.js', 2], ['drawing.js', 3], ['indicators.js', 2], ['pine.js', 1],
+    ]) {
+      const src = read('src', 'tools', file);
+      const hits = (src.match(/err\.layout_guard \? \{ layout_guard: err\.layout_guard \}/g) || []).length;
+      assert.equal(hits, count, `src/tools/${file} should surface the refusal record ${count}x, saw ${hits}`);
+    }
+  });
+
+  it('the guard is called AFTER pure argument validation, not before it', () => {
+    // A CDP round-trip must not be the cost of a typo, and a clean argument
+    // error must not be maskable by a connection error.
+    const ind = read('src', 'core', 'indicators.js');
+    const indBody = ind.slice(ind.indexOf('export async function setInputs'));
+    assert.ok(
+      indBody.indexOf("throw new Error('entity_id is required") < indBody.indexOf('guardLayoutMutation('),
+      'setInputs must validate entity_id before the guard'
+    );
+    const ch = read('src', 'core', 'chart.js');
+    const chBody = ch.slice(ch.indexOf('export async function manageIndicator'));
+    assert.ok(
+      chBody.indexOf("action must be") < chBody.indexOf('guardLayoutMutation('),
+      'manageIndicator must validate action before the guard'
+    );
+    const dr = read('src', 'core', 'drawing.js');
+    const drBody = dr.slice(dr.indexOf('export async function drawShape'));
+    assert.ok(
+      drBody.indexOf('JSON.parse(overridesRaw)') < drBody.indexOf('guardLayoutMutation('),
+      'drawShape must parse its overrides before the guard'
+    );
+  });
+
+  it('manageIndicator surfaces layout_guard on its non-throwing failure returns too', () => {
+    const ch = read('src', 'core', 'chart.js');
+    const body = ch.slice(ch.indexOf('export async function manageIndicator'), ch.indexOf('export async function getVisibleRange'));
+    const returns = body.match(/return \{[^}]*success: false[^}]*\}/gs) || [];
+    assert.ok(returns.length >= 2, 'expected the add-path failure returns');
+    for (const r of returns) {
+      assert.match(r, /layout_guard/, `a success:false return omits layout_guard: ${r.slice(0, 90)}`);
+    }
+  });
+});

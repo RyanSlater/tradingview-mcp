@@ -36,7 +36,10 @@
  * layout id (e.g. 200292006) has NOT been observed. Refusing there would brick
  * every mutating tool, so a numeric-vs-slug pair is classified
  * `identity_incomparable` (proceed + disclose), not `stale_layout_identity`.
- * That branch needs live confirmation — see LIVE-VERIFICATION NOTES below.
+ * A pair differing ONLY in case is `identity_case_mismatch`, on the same
+ * reasoning. Both branches need live confirmation — see LIVE-VERIFICATION NOTES
+ * below. Everything else that disagrees within one id space IS staleness and IS
+ * refused, whatever the values look like.
  *
  * LIVE-VERIFICATION NOTES (nothing here was exercised against a running app;
  * the tradingview MCP server was down when this landed, 2026-08-31):
@@ -85,8 +88,6 @@ export const LAYOUT_IDENTITY_JS = `
     return out;
   })()`;
 
-/** TradingView layout slugs as seen live: 8-12 URL-safe alphanumerics. */
-const SLUG_SHAPE = /^[A-Za-z0-9_-]{6,16}$/;
 const NUMERIC_ID = /^[0-9]+$/;
 
 /**
@@ -147,15 +148,29 @@ export function decideLayoutGuard(identity, { expect_layout, tool } = {}) {
   let coherent = null;
   let reason = 'identity_unreadable';
   if (slug != null && apiId != null) {
+    // Review fix (A1 findings 2 + 3, 2026-08-31). The first cut gated the
+    // REFUSAL on both sides matching a slug SHAPE regex calibrated off a single
+    // observed slug — so a genuinely stale pair whose slug fell outside that
+    // 6-16-char window silently reclassified to "incomparable" and PROCEEDED,
+    // which is the exact incident this guard exists to prevent. The shape regex
+    // is gone: what matters is whether the two values are in the same ID SPACE,
+    // and a same-space disagreement is staleness whatever the values look like.
+    const sameIdSpace = NUMERIC_ID.test(slug) === NUMERIC_ID.test(apiId);
     if (slug === apiId) {
       coherent = true;
       reason = 'coherent';
-    } else if (SLUG_SHAPE.test(slug) && SLUG_SHAPE.test(apiId) && !NUMERIC_ID.test(apiId)) {
-      coherent = false;
-      reason = 'stale_layout_identity';
-    } else {
+    } else if (slug.toLowerCase() === apiId.toLowerCase()) {
+      // Case-only difference. REFUSING here would block a valid single-layout
+      // session over a casing normalization nobody has observed in either
+      // direction; calling it COHERENT would hide a real difference in what may
+      // be a case-sensitive id space. Proceed and disclose — the honest middle.
+      reason = 'identity_case_mismatch';
+    } else if (!sameIdSpace) {
       // Different id SPACES (numeric id vs slug) — not evidence of staleness.
       reason = 'identity_incomparable';
+    } else {
+      coherent = false;
+      reason = 'stale_layout_identity';
     }
   } else if (slug != null || apiId != null) {
     reason = 'identity_partial';

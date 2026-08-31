@@ -84,6 +84,10 @@ export const TRIGGER_LABELS = {
   every_time: 'Every Time',
 };
 
+// Shortest `wanted` that may match as an arbitrary infix. Below this, an
+// abbreviation lands inside an unrelated longer name ("MA" inside "EMA").
+const SUBSTRING_MIN = 4;
+
 /** Normalize label text the way every matcher here does. Pure. */
 export function normLabel(s) {
   return String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
@@ -141,9 +145,16 @@ export function matchOption(options, wanted, { exact = false } = {}) {
       const base = stripVersionSuffix(o).toLowerCase();
       return base.length > 0 && (base.startsWith(wantBase) || wantBase.startsWith(base));
     }]);
+    // Review fix (A1 finding 4, 2026-08-31). The first cut accepted a substring
+    // match in EITHER direction with no length floor, so `indicator: "MA"`
+    // against a chart holding only "EMA v1.0" produced exactly one hit — no
+    // ambiguity refusal — and silently created the alert on the WRONG study.
+    // Reverse containment bought nothing real and is gone; forward containment
+    // keeps the useful case (`"Odds"` -> `"NQ Odds v2.1"`) behind a length floor
+    // that rules out two-character abbreviations landing inside a longer name.
     tiers.push(['substring', (o) => {
       const base = stripVersionSuffix(o).toLowerCase();
-      return base.length > 0 && (base.includes(wantBase) || wantBase.includes(base));
+      return wantBase.length >= SUBSTRING_MIN && base.length > 0 && base.includes(wantBase);
     }]);
   }
 
@@ -436,6 +447,24 @@ async function driveDropdown({ control, wanted, exact = false, label }) {
   return { ok: true, matched: match.matched, match_type: match.match_type, visible_options: options };
 }
 
+/**
+ * A re-locate that came back empty is reported HERE, not three steps later.
+ * Review fix (2026-08-31): `LOCATE_CREATE_FORM_JS` returns early WITHOUT
+ * re-stashing `window.__tvmcpAlertForm` when it cannot find the form, so the
+ * stale handles survive and the failure surfaced downstream as a confusing
+ * "no numeric input in form". The flow already failed SAFE — no wrong alert
+ * could be created — but it misdescribed what went wrong, and diagnostics are
+ * the whole point of the one attended live run this path still owes.
+ */
+async function assertFormStillThere(formReady, afterWhat) {
+  if (formReady?.found) return;
+  await cancelAlertDialog();
+  throw new Error(
+    `alert_create: the create-alert form could not be re-located after ${afterWhat} — dialog cancelled, NO alert created. `
+    + 'The dialog most likely closed or re-rendered mid-flow. Nothing was submitted; verify with alert_list.'
+  );
+}
+
 export async function create({ condition, price, message, indicator, study_condition, trigger }) {
   // E1 fix (2026-07-15): the create dialog cannot be opened by the header
   // button, keyboard Alt+A, or [data-name="alerts"] on TV Desktop
@@ -528,6 +557,9 @@ export async function create({ condition, price, message, indicator, study_condi
     indicatorApplied = true;
     indicatorMatched = r.matched;
     formReady = await evaluate(LOCATE_CREATE_FORM);
+    await assertFormStillThere(formReady, 'the trigger was selected');
+    await assertFormStillThere(formReady, 'the condition was selected');
+    await assertFormStillThere(formReady, 'the indicator was selected');
   }
 
   // E1: apply the condition via the form's condition dropdown. With a study
@@ -717,6 +749,11 @@ export async function create({ condition, price, message, indicator, study_condi
     price_in_form: priceSet?.value_after ?? null,
     created_symbol: created.symbol,
     condition: wantedConditionRaw || '(dialog default)',
+    // The `condition` key carries a PRICE OPERATOR on the price path and an
+    // ALERTCONDITION NAME on the indicator path — two different concepts under
+    // one key. `condition_kind` says which, so a caller never has to guess
+    // (review fix, A1 finding 7).
+    condition_kind: wantedConditionRaw ? (isStudyCondition ? 'study_alertcondition' : 'price_operator') : null,
     condition_applied: wantedConditionRaw ? conditionApplied : null,
     condition_type_created: createdType,
     condition_verified: wantedType ? createdType === wantedType : null,

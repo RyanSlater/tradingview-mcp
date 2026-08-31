@@ -66,8 +66,10 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 > Every result carries a **`layout_guard`** record (`checked`, `coherent`, `reason`, `url_slug`,
 > `api_layout_id`, `api_layout_name`, `expect_layout`, `read_errors`). `checked:false` means the
 > identity could NOT be proven and the call proceeded anyway — disclosed, never a clean pass.
-> A numeric `layoutId()` against an alphanumeric slug is `identity_incomparable`, not staleness
-> (different id spaces; that branch is UNVERIFIED live).
+> A numeric `layoutId()` against an alphanumeric slug is `identity_incomparable`, and a pair
+> differing ONLY in case is `identity_case_mismatch` — neither is treated as staleness (different
+> id spaces / an unobserved casing normalization; both branches are UNVERIFIED live). Everything
+> else that disagrees within one id space IS refused.
 >
 > `layout_switch` is deliberately NOT guarded — it changes the identity on purpose and is the
 > remedy for a stale one. `pane_focus`, the `replay_*` tools and `watchlist_add` are unguarded

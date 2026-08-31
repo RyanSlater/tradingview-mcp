@@ -35,11 +35,26 @@ const MAX_SEGMENT = 120;
 // Control bytes are stripped by CODE POINT rather than by a regex escape: this
 // file is read back as text by the repo's source-assertion tests, and a literal
 // control byte embedded in a regex literal makes the source unreadable to them.
+//
+// BIDI/format controls go too (review fix, 2026-08-31). U+202E RIGHT-TO-LEFT
+// OVERRIDE and its family reorder the rendered text without changing the bytes,
+// so `<RLO>gnp.exe` displays as `exe.png` in a file listing — a spoofing surface
+// in a function whose whole job is to make a caller-supplied name inert.
+function isStrippable(cp) {
+  if (cp < 32 || cp === 127) return true;                 // C0 + DEL
+  if (cp >= 0x80 && cp <= 0x9f) return true;              // C1
+  if (cp === 0x200e || cp === 0x200f) return true;        // LRM / RLM
+  if (cp >= 0x202a && cp <= 0x202e) return true;          // LRE..RLO
+  if (cp >= 0x2066 && cp <= 0x2069) return true;          // LRI..PDI
+  if (cp === 0x061c) return true;                         // ALM
+  if (cp === 0xfeff) return true;                         // BOM / ZWNBSP
+  return false;
+}
+
 function stripControlChars(s) {
   let out = '';
   for (const ch of s) {
-    const cp = ch.codePointAt(0);
-    if (cp >= 32 && cp !== 127) out += ch;
+    if (!isStrippable(ch.codePointAt(0))) out += ch;
   }
   return out;
 }
@@ -80,7 +95,10 @@ export function safeSegment(value, fallback = 'unnamed') {
 
   if (WINDOWS_RESERVED.test(s)) s = '_' + s;
 
-  if (s.length > MAX_SEGMENT) s = s.slice(0, MAX_SEGMENT);
+  // Truncate by CODE POINT, not by UTF-16 code unit: slicing mid-surrogate
+  // leaves an unpaired surrogate in the filename (review fix, A1 finding 6).
+  const points = Array.from(s);
+  if (points.length > MAX_SEGMENT) s = points.slice(0, MAX_SEGMENT).join('');
 
   return s.length > 0 ? s : fallback;
 }
